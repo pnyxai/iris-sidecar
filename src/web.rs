@@ -281,7 +281,7 @@ fn render_opencode_config(base_url: &str, models: &[(String, Option<u64>)], defa
     for (id, max_model_len) in models {
         let mut entry = json!({ "name": id });
         if let Some(ctx) = max_model_len {
-            entry["limit"] = json!({ "context": ctx });
+            entry["maxTokens"] = json!(ctx);
         }
         models_json.insert(id.clone(), entry);
     }
@@ -1182,11 +1182,11 @@ mod tests {
     }
 
     #[test]
-    fn opencode_config_includes_limit_context_when_known() {
+    fn opencode_config_includes_maxtokens_when_known() {
         let out = render_opencode_config("http://localhost:8080/v1", &models(), "PNYX/pocket_network", false);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["limit"]["context"], 131072);
-        assert!(v["provider"]["pnyx-iris"]["models"]["local-llama"].get("limit").is_none());
+        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["maxTokens"], 131072);
+        assert!(v["provider"]["pnyx-iris"]["models"]["local-llama"].get("maxTokens").is_none());
     }
 
     #[test]
