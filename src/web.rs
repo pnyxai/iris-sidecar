@@ -275,13 +275,43 @@ async fn api_client_config(
     })))
 }
 
+/// Return the power of two closest to `n`. Used to compute an OpenCode model's
+/// `limit.output` as ~25% of the total context length.
+fn closest_power_of_two(n: u64) -> u64 {
+    if n == 0 {
+        return 1;
+    }
+    let mut p = 1u64;
+    while p < n {
+        p <<= 1;
+    }
+    let lower = p >> 1;
+    if lower == 0 {
+        return p;
+    }
+    if (n - lower) < (p - n) {
+        lower
+    } else {
+        p
+    }
+}
+
 fn render_opencode_config(base_url: &str, models: &[(String, Option<u64>)], default_model: &str, token_configured: bool) -> String {
     let provider_id = "pnyx-iris";
     let mut models_json = serde_json::Map::new();
     for (id, max_model_len) in models {
         let mut entry = json!({ "name": id });
         if let Some(ctx) = max_model_len {
-            entry["maxTokens"] = json!(ctx);
+            let output = closest_power_of_two(ctx * 25 / 100);
+            entry["limit"] = json!({
+                "context": ctx,
+                "output": output,
+            });
+        } else {
+            tracing::warn!(
+                "opencode config: model '{}' has no max_model_len; omitting limit",
+                id
+            );
         }
         models_json.insert(id.clone(), entry);
     }
@@ -1182,11 +1212,12 @@ mod tests {
     }
 
     #[test]
-    fn opencode_config_includes_maxtokens_when_known() {
+    fn opencode_config_includes_limit_when_known() {
         let out = render_opencode_config("http://localhost:8080/v1", &models(), "PNYX/pocket_network", false);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["maxTokens"], 131072);
-        assert!(v["provider"]["pnyx-iris"]["models"]["local-llama"].get("maxTokens").is_none());
+        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["limit"]["context"], 131072);
+        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["limit"]["output"], 32768);
+        assert!(v["provider"]["pnyx-iris"]["models"]["local-llama"].get("limit").is_none());
     }
 
     #[test]
