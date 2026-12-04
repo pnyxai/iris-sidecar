@@ -274,8 +274,8 @@ fn extract_models(body: &serde_json::Value) -> (Vec<(String, Option<u64>)>, Stri
             }
         }
     }
-    let default_model = if models.iter().any(|(id, _)| id == "PNYX/pocket_network") {
-        "PNYX/pocket_network".to_string()
+    let default_model = if models.iter().any(|(id, _)| id == "PNYX/router") {
+        "PNYX/router".to_string()
     } else if let Some((first, _)) = models.first() {
         first.clone()
     } else {
@@ -462,6 +462,7 @@ fn render_hermes_all(token_configured: bool, renders: &[ProfileRender]) -> Strin
                 "    api_key: \"<YOUR-IRIS-TOKEN>\"  # Replace with iris.token from config.yaml\n",
             );
         }
+        out.push_str(&format!("    model: {}\n", r.default_model));
         out.push_str("    api_mode: chat_completions\n");
         out.push_str("    models:\n");
         if r.models.is_empty() {
@@ -958,13 +959,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     }
     if (tokens.includes(def)) ext.value = def;
     // The Client Config form additionally offers an "All profiles" option that
-    // emits one provider per profile in a single config.
+    // emits one provider per profile in a single config. It is the default
+    // selection (listed first), so leave the select on its first option.
     const client = document.getElementById('client-profile');
     client.innerHTML = '<option value="">All profiles</option>';
     for (const name of tokens) {
       client.insertAdjacentHTML('beforeend', `<option value="${name}">${name}</option>`);
     }
-    if (tokens.includes(def)) client.value = def;
   }
 
   async function addProfile() {
