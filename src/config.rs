@@ -38,6 +38,8 @@ use serde_yaml::Value;
 pub struct Config {
     pub pnyx: PnyxConfig, // Gateway connection settings
     pub iris: IrisConfig,
+    // Local models are global and shared across every PNYX profile. A profile
+    // only selects which PNYX token (key) to use; it partitions external models.
     pub models: HashMap<String, ModelConfig>,
     #[serde(skip)]
     pub config_path: PathBuf, // Not serialized — used for write-back
@@ -53,19 +55,39 @@ pub struct Config {
 pub struct PnyxConfig {
     pub base_url: String,     // e.g. "https://gateway.pnyxai.com"
     pub service_name: String, // e.g. "text-generation"
-    pub access_token: String, // Token used to authenticate with the gateway
+    pub profile_tokens: HashMap<String, String>,
+    pub default_profile: String,
 }
 
 impl PnyxConfig {
     /// Build the full gateway URL: {base_url}/relay/{service_name}
     pub fn gateway_relay_url(&self) -> String {
-        format!("{}/relay/{}", self.base_url.trim_end_matches('/'), self.service_name)
+        format!(
+            "{}/relay/{}",
+            self.base_url.trim_end_matches('/'),
+            self.service_name
+        )
     }
     pub fn gateway_insights_url(&self) -> String {
         format!("{}/insights", self.base_url.trim_end_matches('/'))
     }
     pub fn gateway_traces_url(&self) -> String {
         format!("{}/traces", self.base_url.trim_end_matches('/'))
+    }
+
+    pub fn access_token(&self, profile: Option<&str>) -> &str {
+        profile
+            .and_then(|name| self.profile_tokens.get(name))
+            .or_else(|| self.profile_tokens.get(&self.default_profile))
+            .or_else(|| self.profile_tokens.get("default"))
+            .expect("PnyxConfig must contain at least one profile token")
+    }
+
+    /// Returns true when `name` matches a configured profile token key.
+    /// Used to recognise a profile embedded in the request URL path
+    /// (e.g. `/<profile>/v1/...`) so the matching token can be selected.
+    pub fn is_known_profile(&self, name: &str) -> bool {
+        self.profile_tokens.contains_key(name)
     }
 }
 
@@ -78,7 +100,7 @@ impl PnyxConfig {
 pub struct IrisConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>, // Optional bearer token clients must send to Iris
-    pub port: u16,             // TCP port to listen on (default 8080)
+    pub port: u16, // TCP port to listen on (default 8080)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackConfig>, // Optional fallback to local model on gateway errors
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,9 +159,9 @@ pub struct WebUiConfig {
 // ──────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
-    pub endpoint: String,                // Base URL of the local model
-    pub model_name: String,              // Model identifier to use in the JSON payload
-    pub max_model_len: u64,              // Context length (tokens) of the model
+    pub endpoint: String,   // Base URL of the local model
+    pub model_name: String, // Model identifier to use in the JSON payload
+    pub max_model_len: u64, // Context length (tokens) of the model
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_api_path: Option<String>, // Optional path override for local model calls
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -171,7 +193,10 @@ fn default_bind_address() -> String {
 /// Parse a boolean from an environment variable.
 /// Accepts "true", "1", "yes" (case-insensitive); anything else is false.
 fn parse_bool_env(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -187,7 +212,13 @@ impl Config {
             Some(v) => models_from_value(v)?,
             None => HashMap::new(),
         };
-        Ok(Config { pnyx, iris, models, config_path, read_only: false })
+        Ok(Config {
+            pnyx,
+            iris,
+            models,
+            config_path,
+            read_only: false,
+        })
     }
 }
 
@@ -204,15 +235,27 @@ impl PnyxConfig {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| default_service_name());
-        let access_token = value
-            .get("access_token")
+        let mut profile_tokens = match value.get("profile_tokens") {
+            Some(tokens) => serde_yaml::from_value::<HashMap<String, String>>(tokens.clone())
+                .with_context(|| "pnyx.profile_tokens must be a map of profile names to tokens")?,
+            None => HashMap::new(),
+        };
+        if let Some(access_token) = value.get("access_token").and_then(|v| v.as_str()) {
+            profile_tokens.insert("default".to_string(), access_token.to_string());
+        }
+        if profile_tokens.is_empty() {
+            anyhow::bail!("Missing required field: pnyx.profile_tokens");
+        }
+        let default_profile = value
+            .get("default_profile")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow::anyhow!("Missing required field: pnyx.access_token"))?;
+            .map(str::to_string)
+            .unwrap_or_else(|| "default".to_string());
         Ok(PnyxConfig {
             base_url,
             service_name,
-            access_token,
+            profile_tokens,
+            default_profile,
         })
     }
 }
@@ -312,7 +355,11 @@ impl ModelConfig {
         let max_model_len = value
             .get("max_model_len")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing required field: max_model_len (must be a positive integer of tokens)"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Missing required field: max_model_len (must be a positive integer of tokens)"
+                )
+            })?;
         if max_model_len == 0 {
             anyhow::bail!("Invalid field: max_model_len must be greater than 0");
         }
@@ -378,8 +425,29 @@ impl Config {
             .with_context(|| format!("Failed to convert config file: {:?}", path))?;
 
         // Step 4 – environment overrides (highest priority)
+        for (name, token) in env::vars() {
+            if let Some(profile) = name.strip_prefix("PNYX_TOKEN_") {
+                if !profile.is_empty() {
+                    config
+                        .pnyx
+                        .profile_tokens
+                        .insert(profile.to_ascii_lowercase(), token);
+                }
+            }
+        }
+        if let Ok(profile) = env::var("PNYX_PROFILE") {
+            if config.pnyx.profile_tokens.contains_key(&profile) {
+                config.pnyx.default_profile = profile;
+            }
+        }
         if let Ok(token) = env::var("PNYX_TOKEN") {
-            config.pnyx.access_token = token;
+            config
+                .pnyx
+                .profile_tokens
+                .insert("default".to_string(), token);
+            if config.pnyx.default_profile == "default" {
+                config.pnyx.default_profile = "default".to_string();
+            }
         }
         if let Ok(token) = env::var("PNYX_IRIS_TOKEN") {
             config.iris.token = Some(token);
@@ -406,10 +474,13 @@ impl Config {
     /// Refuses to write when running in read-only mode.
     pub fn save(&self) -> Result<()> {
         if self.read_only {
-            anyhow::bail!("Config is read-only (IRIS_CONFIG_READONLY); refusing to write {:?}", self.config_path);
+            anyhow::bail!(
+                "Config is read-only (IRIS_CONFIG_READONLY); refusing to write {:?}",
+                self.config_path
+            );
         }
-        let yaml = serde_yaml::to_string(self)
-            .with_context(|| "Failed to serialize config to YAML")?;
+        let yaml =
+            serde_yaml::to_string(self).with_context(|| "Failed to serialize config to YAML")?;
         std::fs::write(&self.config_path, yaml)
             .with_context(|| format!("Failed to write config file: {:?}", self.config_path))?;
         tracing::info!("Saved config to {:?}", self.config_path);
@@ -459,7 +530,10 @@ custom_headers:
         let model = ModelConfig::from_value(Some(&value)).unwrap();
         assert_eq!(model.max_model_len, 32000);
         assert_eq!(
-            model.custom_headers.get("Authorization").map(String::as_str),
+            model
+                .custom_headers
+                .get("Authorization")
+                .map(String::as_str),
             Some("Bearer local-token")
         );
         assert_eq!(

@@ -1,5 +1,10 @@
 pnyx:
-  access_token: "your-pnyx-workgroup-token"
+  profile_tokens:
+    default: "your-pnyx-workgroup-token"
+    # workgroup-a: "another-pnyx-token"
+  default_profile: "default"
+  # Backward-compatible single-token fallback:
+  # access_token: "your-pnyx-workgroup-token"
   base_url: "https://gateway.pnyxai.com"
   service_name: "text-generation"
 
@@ -22,6 +27,10 @@ iris:
   # config-editing controls and config.yaml is never written.
 
 models:
+  # Local models are GLOBAL: they are shared across every PNYX profile. A
+  # profile only selects which PNYX token (key) Iris uses for the upstream call;
+  # it does not partition models. Add a model once and it is available to all
+  # profiles.
   gpt-oss-20b:
     endpoint: "http://127.0.0.1:8000"
     model_name: "gpt-oss-20b-INT4"

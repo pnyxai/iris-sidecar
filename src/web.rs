@@ -85,8 +85,16 @@ pub async fn health_checker_task(client: reqwest::Client, state: WebState) {
         locked.last_health_check = Some(Instant::now());
 
         // Check PNYX gateway health endpoint
-        let pnyx_health = format!("{}/healthz", locked.config.pnyx.base_url.trim_end_matches('/'));
-        let pnyx_status = match client.get(&pnyx_health).timeout(Duration::from_secs(5)).send().await {
+        let pnyx_health = format!(
+            "{}/healthz",
+            locked.config.pnyx.base_url.trim_end_matches('/')
+        );
+        let pnyx_status = match client
+            .get(&pnyx_health)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if resp.status() == StatusCode::OK {
                     "200 OK".to_string()
@@ -108,6 +116,7 @@ pub async fn health_checker_task(client: reqwest::Client, state: WebState) {
 pub async fn fetch_available_models(
     client: &reqwest::Client,
     pnyx_config: &PnyxConfig,
+    profile: Option<&str>,
 ) -> Result<Vec<String>, reqwest::Error> {
     let url = format!(
         "{}/models?service={}",
@@ -116,7 +125,10 @@ pub async fn fetch_available_models(
     );
     let resp = client
         .get(&url)
-        .header("Authorization", format!("Bearer {}", pnyx_config.access_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", pnyx_config.access_token(profile)),
+        )
         .timeout(Duration::from_secs(10))
         .send()
         .await?;
@@ -147,33 +159,45 @@ pub async fn fetch_available_models(
 
     tags.sort();
 
-    tracing::info!("Fetched {} available models signatures from PNYX", tags.len());
+    tracing::info!(
+        "Fetched {} available models signatures from PNYX",
+        tags.len()
+    );
     Ok(tags)
 }
 
 // ──────────────────────────────────────────────────────────────
 // Fetch OpenAI-style /v1/models list from PNYX gateway
 // ──────────────────────────────────────────────────────────────
-async fn api_v1_models(State(state): State<WebState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let body = fetch_v1_models_body(&state).await?;
+async fn api_v1_models(
+    State(state): State<WebState>,
+    Query(q): Query<ProfileQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let body = fetch_v1_models_body(&state, q.profile.as_deref()).await?;
     Ok(Json(body))
 }
 
 // Shared helper: fetch the OpenAI-style /v1/models body from the PNYX gateway,
 // advertising healthy local suppliers the same way the relay does.
-async fn fetch_v1_models_body(state: &WebState) -> Result<serde_json::Value, StatusCode> {
+async fn fetch_v1_models_body(
+    state: &WebState,
+    profile: Option<&str>,
+) -> Result<serde_json::Value, StatusCode> {
     let (client, gateway_url, access_token, local_suppliers) = {
         let guard = state.read().await;
+        // The profile selects which PNYX token to use for this /v1/models fetch.
+        // Local models are global, so all healthy ones are advertised regardless
+        // of profile.
         let healthy: Vec<String> = guard
             .model_health
             .iter()
             .filter(|(_, healthy)| **healthy)
-            .map(|(name, _)| name.clone())
+            .map(|(key, _)| key.clone())
             .collect();
         (
             guard.client.clone(),
             guard.config.pnyx.gateway_relay_url(),
-            guard.config.pnyx.access_token.clone(),
+            guard.config.pnyx.access_token(profile).to_string(),
             suppliers_header_value(&guard.models, &healthy),
         )
     };
@@ -186,8 +210,7 @@ async fn fetch_v1_models_body(state: &WebState) -> Result<serde_json::Value, Sta
     if !local_suppliers.is_empty() {
         req = req.header("Pnyx-Local-Suppliers", local_suppliers);
     }
-    match req.timeout(Duration::from_secs(10)).send().await
-    {
+    match req.timeout(Duration::from_secs(10)).send().await {
         Ok(resp) => {
             let status = resp.status();
             if !status.is_success() {
@@ -217,29 +240,28 @@ async fn fetch_v1_models_body(state: &WebState) -> Result<serde_json::Value, Sta
 #[derive(Debug, Deserialize)]
 struct ClientConfigQuery {
     platform: String,
+    profile: Option<String>,
+    all_profiles: Option<bool>,
 }
 
-async fn api_client_config(
-    State(state): State<WebState>,
-    Query(q): Query<ClientConfigQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let bad = |code: StatusCode, msg: String| {
-        tracing::warn!("client_config request failed: {}", msg);
-        (code, Json(json!({ "error": msg })))
-    };
+#[derive(Debug, Deserialize)]
+struct ProfileQuery {
+    profile: Option<String>,
+}
 
-    let (iris_port, token_configured) = {
-        let guard = state.read().await;
-        (guard.config.iris.port, guard.config.iris.token.is_some())
-    };
+/// Per-profile data needed to render one provider block in a client config.
+struct ProfileRender {
+    profile: String,
+    models: Vec<(String, Option<u64>)>,
+    base_url: String,
+    default_model: String,
+}
 
-    let body = fetch_v1_models_body(&state)
-        .await
-        .map_err(|code| bad(code, "Failed to fetch model list from PNYX gateway".to_string()))?;
-
-    // Live gateway list is the single source of truth: healthy local models are
-    // included because the fetch advertises them via Pnyx-Local-Suppliers.
-    // Each entry is (model id, optional max_model_len in tokens).
+/// Pull the model list + default model out of a PNYX /v1/models response.
+/// The live gateway list is the source of truth: healthy local models are
+/// included because the fetch advertises them via Pnyx-Local-Suppliers.
+/// Each entry is (model id, optional max_model_len in tokens).
+fn extract_models(body: &serde_json::Value) -> (Vec<(String, Option<u64>)>, String) {
     let mut seen = std::collections::HashSet::new();
     let mut models: Vec<(String, Option<u64>)> = Vec::new();
     if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
@@ -252,26 +274,89 @@ async fn api_client_config(
             }
         }
     }
-
-    let base_url = format!("http://localhost:{}/v1", iris_port);
-    let default_model = if models.iter().any(|(id, _)| id == "PNYX/pocket_network") {
-        "PNYX/pocket_network".to_string()
+    let default_model = if models.iter().any(|(id, _)| id == "PNYX/router") {
+        "PNYX/router".to_string()
     } else if let Some((first, _)) = models.first() {
         first.clone()
     } else {
         "<model-id>".to_string()
     };
+    (models, default_model)
+}
+
+async fn api_client_config(
+    State(state): State<WebState>,
+    Query(q): Query<ClientConfigQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let bad = |code: StatusCode, msg: String| {
+        tracing::warn!("client_config request failed: {}", msg);
+        (code, Json(json!({ "error": msg })))
+    };
+
+    let (iris_port, token_configured, all_profiles, profiles) = {
+        let guard = state.read().await;
+        let mut names: Vec<String> = guard.config.pnyx.profile_tokens.keys().cloned().collect();
+        names.sort();
+        (
+            guard.config.iris.port,
+            guard.config.iris.token.is_some(),
+            q.all_profiles.unwrap_or(false),
+            names,
+        )
+    };
+
+    // Resolve which profiles to render. "All profiles" emits one provider per
+    // profile, each with its own token-scoped model list; otherwise a single
+    // (explicit or default) profile.
+    let selected: Vec<String> = if all_profiles {
+        profiles
+    } else {
+        let guard = state.read().await;
+        let name = q
+            .profile
+            .clone()
+            .unwrap_or_else(|| guard.config.pnyx.default_profile.clone());
+        drop(guard);
+        vec![name]
+    };
+
+    let mut renders: Vec<ProfileRender> = Vec::with_capacity(selected.len());
+    for profile in &selected {
+        let body = fetch_v1_models_body(&state, Some(profile.as_str()))
+            .await
+            .map_err(|code| {
+                bad(
+                    code,
+                    "Failed to fetch model list from PNYX gateway".to_string(),
+                )
+            })?;
+        let (models, default_model) = extract_models(&body);
+        let base_url = format!("http://localhost:{}/{}/v1", iris_port, profile);
+        renders.push(ProfileRender {
+            profile: profile.clone(),
+            models,
+            base_url,
+            default_model,
+        });
+    }
+
+    let model_count: usize = renders.iter().map(|r| r.models.len()).sum();
 
     let content = match q.platform.as_str() {
-        "opencode" => render_opencode_config(&base_url, &models, &default_model, token_configured),
-        "hermes" => render_hermes_config(&base_url, &models, &default_model, token_configured),
-        other => return Err(bad(StatusCode::BAD_REQUEST, format!("Unknown platform '{}'", other))),
+        "opencode" => render_opencode_all(token_configured, &renders),
+        "hermes" => render_hermes_all(token_configured, &renders),
+        other => {
+            return Err(bad(
+                StatusCode::BAD_REQUEST,
+                format!("Unknown platform '{}'", other),
+            ))
+        }
     };
 
     Ok(Json(json!({
         "platform": q.platform,
         "content": content,
-        "model_count": models.len(),
+        "model_count": model_count,
     })))
 }
 
@@ -296,8 +381,15 @@ fn closest_power_of_two(n: u64) -> u64 {
     }
 }
 
-fn render_opencode_config(base_url: &str, models: &[(String, Option<u64>)], default_model: &str, token_configured: bool) -> String {
-    let provider_id = "pnyx-iris";
+/// Build the OpenCode provider object for a single profile.
+fn opencode_provider(
+    base_url: &str,
+    models: &[(String, Option<u64>)],
+    token_configured: bool,
+    profile: &str,
+) -> serde_json::Value {
+    // Each profile is exposed as its own provider so clients can target a
+    // specific PNYX token/endpoint.
     let mut models_json = serde_json::Map::new();
     for (id, max_model_len) in models {
         let mut entry = json!({ "name": id });
@@ -324,16 +416,30 @@ fn render_opencode_config(base_url: &str, models: &[(String, Option<u64>)], defa
 
     let mut provider = serde_json::Map::new();
     provider.insert("npm".to_string(), json!("@ai-sdk/openai-compatible"));
-    provider.insert("name".to_string(), json!("PNYX Iris Sidecar"));
+    provider.insert(
+        "name".to_string(),
+        json!(format!("PNYX Iris Sidecar - {}", profile)),
+    );
     provider.insert("options".to_string(), serde_json::Value::Object(options));
     provider.insert("models".to_string(), serde_json::Value::Object(models_json));
+    serde_json::Value::Object(provider)
+}
+
+/// Render an OpenCode config with one provider per profile
+/// (keyed `pnyx-iris-<profile>`).
+fn render_opencode_all(token_configured: bool, renders: &[ProfileRender]) -> String {
+    let mut provider_map = serde_json::Map::new();
+    for r in renders {
+        let key = format!("pnyx-iris-{}", r.profile);
+        provider_map.insert(
+            key,
+            opencode_provider(&r.base_url, &r.models, token_configured, &r.profile),
+        );
+    }
 
     let value = json!({
         "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            provider_id: serde_json::Value::Object(provider),
-        },
-        "model": format!("{}/{}", provider_id, default_model),
+        "provider": serde_json::Value::Object(provider_map),
     });
 
     let mut out = String::new();
@@ -342,26 +448,33 @@ fn render_opencode_config(base_url: &str, models: &[(String, Option<u64>)], defa
     out
 }
 
-fn render_hermes_config(base_url: &str, models: &[(String, Option<u64>)], default_model: &str, token_configured: bool) -> String {
+/// Render a Hermes config with one `custom_providers` entry per profile.
+fn render_hermes_all(token_configured: bool, renders: &[ProfileRender]) -> String {
     let mut out = String::new();
     out.push_str("# Paste into Hermes config.yaml\n");
     out.push_str("# Points to the local Iris sidecar (serves gateway + healthy local models)\n");
     out.push_str("custom_providers:\n");
-    out.push_str("  - name: Iris (PNYX Sidecar)\n");
-    out.push_str(&format!("    base_url: {}\n", base_url));
-    if token_configured {
-        out.push_str("    api_key: \"<YOUR-IRIS-TOKEN>\"  # Replace with iris.token from config.yaml\n");
-    }
-    out.push_str(&format!("    model: {}\n", default_model));
-    out.push_str("    api_mode: chat_completions\n");
-    out.push_str("    models:\n");
-    if models.is_empty() {
-        out.push_str("      {}  # No models returned by the gateway\n");
-    } else {
-        for (id, max_model_len) in models {
-            match max_model_len {
-                Some(ctx) => out.push_str(&format!("      \"{}\": {{max_model_len: {}}}\n", id, ctx)),
-                None => out.push_str(&format!("      \"{}\": {{}}\n", id)),
+    for r in renders {
+        out.push_str(&format!("  - name: Iris (PNYX Sidecar - {})\n", r.profile));
+        out.push_str(&format!("    base_url: {}\n", r.base_url));
+        if token_configured {
+            out.push_str(
+                "    api_key: \"<YOUR-IRIS-TOKEN>\"  # Replace with iris.token from config.yaml\n",
+            );
+        }
+        out.push_str(&format!("    model: {}\n", r.default_model));
+        out.push_str("    api_mode: chat_completions\n");
+        out.push_str("    models:\n");
+        if r.models.is_empty() {
+            out.push_str("      {}  # No models returned by the gateway\n");
+        } else {
+            for (id, max_model_len) in &r.models {
+                match max_model_len {
+                    Some(ctx) => {
+                        out.push_str(&format!("      \"{}\": {{max_model_len: {}}}\n", id, ctx))
+                    }
+                    None => out.push_str(&format!("      \"{}\": {{}}\n", id)),
+                }
             }
         }
     }
@@ -450,9 +563,25 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 </div>
 
 <div class="card">
+  <h2>PNYX Profiles</h2>
+  <table id="profiles-table">
+    <thead><tr><th>Profile</th><th>Token</th><th>Default</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <h3>Add Profile</h3>
+  <div class="row">
+    <label>Name <span class="tooltip" data-tip="The profile key used to select this token (e.g. default, work).">(?)</span></label>
+    <input id="new-profile-name" placeholder="profile-name" />
+    <label>Token <span class="tooltip" data-tip="The PNYX workgroup token for this profile.">(?)</span></label>
+    <input id="new-profile-token" type="password" size="40" placeholder="(hidden)" />
+    <button id="add-profile-btn" onclick="addProfile()">Add Profile</button>
+  </div>
+</div>
+
+<div class="card">
   <h2>Local Models</h2>
   <table id="models-table">
-    <thead><tr><th>PNYX Reference Tag</th><th>PNYX Remote Configured</th><th>Endpoint</th><th>Model Name</th><th>Max Model Len</th><th>Custom API Path</th><th>Custom Headers</th><th></th></tr></thead>
+    <thead><tr><th>Profile</th><th>PNYX Reference Tag</th><th>PNYX Remote Configured</th><th>Endpoint</th><th>Model Name</th><th>Max Model Len</th><th>Custom API Path</th><th>Custom Headers</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
   <div id="add-model-section">
@@ -496,6 +625,10 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
 <div class="card">
   <h2>External Models <a href="https://app.pnyxai.com/routing/groups" target="_blank" style="font-size:0.85rem; color:var(--accent); text-decoration:none; margin-left:0.5rem;">Configure models in PNYX →</a></h2>
+  <div class="row">
+    <label for="ext-profile">Profile:</label>
+    <select id="ext-profile" onchange="loadV1Models()"></select>
+  </div>
   <table id="external-models-table">
     <thead><tr><th>PNYX Reference Tag</th><th>Provider</th><th>Max Model Len</th></tr></thead>
     <tbody></tbody>
@@ -511,6 +644,8 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <option value="opencode">OpenCode (opencode.json)</option>
       <option value="hermes">Hermes (config.yaml)</option>
     </select>
+    <label for="client-profile">Profile:</label>
+    <select id="client-profile"></select>
     <button id="generate-btn" onclick="loadClientConfig()">Generate</button>
     <button id="copy-btn" onclick="copyClientConfig()" disabled>Copy</button>
     <span id="copy-feedback" style="color: var(--good); display:none">Copied!</span>
@@ -562,7 +697,9 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   async function loadV1Models() {
     try {
-      const r = await fetch('/api/v1_models');
+      const p = document.getElementById('ext-profile').value;
+      const url = '/api/v1_models' + (p ? '?profile=' + encodeURIComponent(p) : '');
+      const r = await fetch(url);
       if (!r.ok) throw new Error('Failed to fetch /v1/models');
       const d = await r.json();
       v1Models = Array.isArray(d.data) ? d.data : [];
@@ -572,8 +709,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   function renderModels() {
     if (!currentConfig) return;
-    const configured = currentConfig.models || {};
-    const configuredIds = new Set(Object.keys(configured));
+    // Local models are global and shared across all profiles.
+    const models = currentConfig.models || {};
+    const configured = [];
+    const configuredIds = new Set();
+    for (const [tag, m] of Object.entries(models)) {
+      configured.push({ tag, m });
+      configuredIds.add(tag);
+    }
 
     const normalizedV1 = v1Models.map(m => ({
       id: m.id,
@@ -602,7 +745,10 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     tbody.innerHTML = '';
     const availableSet = new Set(availableModels);
 
-    for (const [tag, m] of Object.entries(configured)) {
+    if (configured.length === 0) {
+      tbody.insertAdjacentHTML('beforeend', '<tr><td colspan="9">No local models configured.</td></tr>');
+    }
+    for (const { tag, m } of configured) {
       const isLocalBackend = localBackendIds.has(tag);
       const configuredMark = isLocalBackend ? '<span title="Listed as Local User Backend">✓</span>' : '';
       const valid = availableSet.has(tag);
@@ -640,7 +786,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       const d = await r.json();
       let html = '';
       for (const [tag, ok] of Object.entries(d.models)) {
-        html += `<span class="indicator ${ok ? 'good' : 'bad'}"></span>${tag}<br>`;
+        html += `<span class="indicator ${ok ? 'good' : 'bad'}"></span>${escapeHtml(tag)}<br>`;
       }
       if (d.last_checked) {
         html += `<br><span class="mono">Last checked: ${d.last_checked}</span>`;
@@ -753,11 +899,18 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       availableModels = availD.models || [];
       updateTagDropdown();
 
+      renderProfiles();
+      populateProfileDropdowns();
+
       const fb = d.iris && d.iris.fallback;
       document.getElementById('fallback-enabled').checked = !!(fb && fb.on_gateway_error);
       const sel = document.getElementById('fallback-model');
       sel.innerHTML = '<option value="random">Random</option>';
-      for (const tag of Object.keys(d.models || {})) {
+      const allTags = new Set();
+      for (const models of Object.values(d.models || {})) {
+        for (const tag of Object.keys(models || {})) allTags.add(tag);
+      }
+      for (const tag of allTags) {
         sel.insertAdjacentHTML('beforeend', `<option value="${tag}">${tag}</option>`);
       }
       if (fb) sel.value = fb.fallback_model || 'random';
@@ -765,6 +918,80 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       renderModels();
       await loadV1Models();
     } catch (e) { console.error(e); }
+  }
+
+  function renderProfiles() {
+    const pnyx = (currentConfig && currentConfig.pnyx) || {};
+    const tokens = pnyx.profile_tokens || {};
+    const def = pnyx.default_profile || 'default';
+    const tbody = document.querySelector('#profiles-table tbody');
+    tbody.innerHTML = '';
+    if (Object.keys(tokens).length === 0) {
+      tbody.insertAdjacentHTML('beforeend', '<tr><td colspan="4">No profiles configured.</td></tr>');
+      return;
+    }
+    const readOnly = currentConfig && currentConfig.read_only;
+    for (const [name, token] of Object.entries(tokens)) {
+      const masked = (typeof token === 'string' && token.length > 8)
+        ? token.slice(0, 4) + '...' + token.slice(-4)
+        : (token || '');
+      const isDefault = name === def;
+      const defaultCell = isDefault
+        ? '<b>✓ default</b>'
+        : (readOnly ? '' : `<button onclick="setDefaultProfile('${escapeHtml(name)}')">Make default</button>`);
+      const removeCell = readOnly || Object.keys(tokens).length <= 1
+        ? ''
+        : `<td><button onclick="removeProfile('${escapeHtml(name)}')">Remove</button></td>`;
+      tbody.insertAdjacentHTML('beforeend', `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(masked)}</td><td>${defaultCell}</td>${removeCell}</tr>`);
+    }
+  }
+
+  function populateProfileDropdowns() {
+    const pnyx = (currentConfig && currentConfig.pnyx) || {};
+    const tokens = Object.keys(pnyx.profile_tokens || {});
+    const def = pnyx.default_profile || 'default';
+    // The External Models section selects a profile (which PNYX token to use for
+    // the model listing).
+    const ext = document.getElementById('ext-profile');
+    ext.innerHTML = '';
+    for (const name of tokens) {
+      ext.insertAdjacentHTML('beforeend', `<option value="${name}">${name}</option>`);
+    }
+    if (tokens.includes(def)) ext.value = def;
+    // The Client Config form additionally offers an "All profiles" option that
+    // emits one provider per profile in a single config. It is the default
+    // selection (listed first), so leave the select on its first option.
+    const client = document.getElementById('client-profile');
+    client.innerHTML = '<option value="">All profiles</option>';
+    for (const name of tokens) {
+      client.insertAdjacentHTML('beforeend', `<option value="${name}">${name}</option>`);
+    }
+  }
+
+  async function addProfile() {
+    const name = document.getElementById('new-profile-name').value.trim();
+    const token = document.getElementById('new-profile-token').value.trim();
+    if (!name || !token) return showMsg('Enter a profile name and token', false);
+    const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ add_profile: { name, token } }) });
+    if (r.ok) {
+      showMsg('Profile added');
+      document.getElementById('new-profile-name').value = '';
+      document.getElementById('new-profile-token').value = '';
+      await loadConfig();
+    } else showMsg('Failed to add profile', false);
+  }
+
+  async function removeProfile(name) {
+    if (!confirm('Remove profile "' + name + '"?')) return;
+    const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ remove_profile: name }) });
+    if (r.ok) { showMsg('Profile removed'); await loadConfig(); }
+    else showMsg('Failed to remove profile', false);
+  }
+
+  async function setDefaultProfile(name) {
+    const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ default_profile: name }) });
+    if (r.ok) { showMsg('Default profile set'); await loadConfig(); }
+    else showMsg('Failed to set default profile', false);
   }
 
   async function saveToken() {
@@ -844,7 +1071,15 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     clientConfigText = '';
     out.textContent = 'Fetching live model list from the gateway...';
     try {
-      const r = await fetch('/api/client_config?platform=' + encodeURIComponent(platform));
+      const profile = document.getElementById('client-profile').value;
+      const params = new URLSearchParams({ platform });
+      // Empty value = the "All profiles" option: emit one provider per profile.
+      if (profile) {
+        params.set('profile', profile);
+      } else {
+        params.set('all_profiles', 'true');
+      }
+      const r = await fetch('/api/client_config?' + params.toString());
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
       clientConfigText = d.content || '';
@@ -905,15 +1140,20 @@ async fn api_health(State(state): State<WebState>) -> Json<serde_json::Value> {
 
     let pnyx_status = locked.metrics.last_pnyx_status.lock().unwrap().clone();
     let pnyx_time = locked.metrics.last_pnyx_check_time.lock().unwrap();
-        let pnyx_last = pnyx_time.map(|t| {
-        let secs = t.elapsed().as_secs();
-        format_ago(secs)
-    }).unwrap_or_else(|| "never".to_string());
+    let pnyx_last = pnyx_time
+        .map(|t| {
+            let secs = t.elapsed().as_secs();
+            format_ago(secs)
+        })
+        .unwrap_or_else(|| "never".to_string());
 
-    let models_last = locked.last_health_check.map(|t| {
-        let secs = t.elapsed().as_secs();
-        format_ago(secs)
-    }).unwrap_or_else(|| "never".to_string());
+    let models_last = locked
+        .last_health_check
+        .map(|t| {
+            let secs = t.elapsed().as_secs();
+            format_ago(secs)
+        })
+        .unwrap_or_else(|| "never".to_string());
 
     Json(json!({
         "models": health,
@@ -951,8 +1191,16 @@ async fn api_stats(State(state): State<WebState>) -> Json<serde_json::Value> {
     let (local_count, local_total) = locked.metrics.local_stats();
     let (pnyx_count, pnyx_total) = locked.metrics.pnyx_stats();
 
-    let local_avg = if local_count > 0 { local_total / local_count } else { 0 };
-    let pnyx_avg = if pnyx_count > 0 { pnyx_total / pnyx_count } else { 0 };
+    let local_avg = if local_count > 0 {
+        local_total / local_count
+    } else {
+        0
+    };
+    let pnyx_avg = if pnyx_count > 0 {
+        pnyx_total / pnyx_count
+    } else {
+        0
+    };
 
     let usage = json!({
         "prompt_tokens": stat_json(locked.metrics.prompt_tokens_stats()),
@@ -995,7 +1243,7 @@ async fn api_refresh_models(State(state): State<WebState>) -> Result<StatusCode,
         (guard.client.clone(), guard.config.pnyx.clone())
     };
 
-    match fetch_available_models(&client, &pnyx_config).await {
+    match fetch_available_models(&client, &pnyx_config, None).await {
         Ok(models) => {
             let mut locked = state.write().await;
             locked.available_models = models;
@@ -1022,10 +1270,15 @@ async fn api_config(State(state): State<WebState>) -> Json<serde_json::Value> {
 
     // Mask tokens for the UI
     if let Some(pnyx) = cfg.get_mut("pnyx") {
-        if let Some(token) = pnyx.get_mut("access_token") {
-            if let Some(s) = token.as_str() {
-                if s.len() > 8 {
-                    *token = json!(format!("{}...{}", &s[..4], &s[s.len()-4..]));
+        if let Some(tokens) = pnyx
+            .get_mut("profile_tokens")
+            .and_then(|v| v.as_object_mut())
+        {
+            for token in tokens.values_mut() {
+                if let Some(s) = token.as_str() {
+                    if s.len() > 8 {
+                        *token = json!(format!("{}...{}", &s[..4], &s[s.len() - 4..]));
+                    }
                 }
             }
         }
@@ -1034,14 +1287,17 @@ async fn api_config(State(state): State<WebState>) -> Json<serde_json::Value> {
         if let Some(token) = iris.get_mut("token") {
             if let Some(s) = token.as_str() {
                 if s.len() > 8 {
-                    *token = json!(format!("{}...{}", &s[..4], &s[s.len()-4..]));
+                    *token = json!(format!("{}...{}", &s[..4], &s[s.len() - 4..]));
                 }
             }
         }
     }
     if let Some(models) = cfg.get_mut("models").and_then(|m| m.as_object_mut()) {
         for model in models.values_mut() {
-            if let Some(headers) = model.get_mut("custom_headers").and_then(|h| h.as_object_mut()) {
+            if let Some(headers) = model
+                .get_mut("custom_headers")
+                .and_then(|h| h.as_object_mut())
+            {
                 for value in headers.values_mut() {
                     if value.as_str().is_some() {
                         *value = json!("***");
@@ -1057,6 +1313,9 @@ async fn api_config(State(state): State<WebState>) -> Json<serde_json::Value> {
 #[derive(Debug, Deserialize)]
 struct ConfigUpdate {
     pnyx_access_token: Option<String>,
+    default_profile: Option<String>,
+    add_profile: Option<ProfileAdd>,
+    remove_profile: Option<String>,
     fallback: Option<FallbackUpdate>,
     base_url: Option<String>,
     service_name: Option<String>,
@@ -1066,6 +1325,12 @@ struct ConfigUpdate {
 struct FallbackUpdate {
     on_gateway_error: bool,
     fallback_model: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileAdd {
+    name: String,
+    token: String,
 }
 
 async fn api_config_update(
@@ -1080,7 +1345,49 @@ async fn api_config_update(
     let mut service_changed = false;
 
     if let Some(token) = payload.pnyx_access_token {
-        locked.config.pnyx.access_token = token;
+        let profile = locked.config.pnyx.default_profile.clone();
+        locked.config.pnyx.profile_tokens.insert(profile, token);
+    }
+
+    if let Some(add) = payload.add_profile {
+        let name = add.name.trim().to_string();
+        if name.is_empty() {
+            tracing::warn!("Rejected add_profile: empty profile name");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        locked.config.pnyx.profile_tokens.insert(name, add.token);
+    }
+
+    if let Some(remove) = payload.remove_profile {
+        let name = remove.trim().to_string();
+        if locked.config.pnyx.profile_tokens.len() <= 1 {
+            tracing::warn!("Rejected remove_profile: cannot remove the last profile");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        locked.config.pnyx.profile_tokens.remove(&name);
+        if locked.config.pnyx.default_profile == name {
+            locked.config.pnyx.default_profile = locked
+                .config
+                .pnyx
+                .profile_tokens
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+        }
+    }
+
+    if let Some(default) = payload.default_profile {
+        let default = default.trim().to_string();
+        if locked.config.pnyx.profile_tokens.contains_key(&default) {
+            locked.config.pnyx.default_profile = default;
+        } else {
+            tracing::warn!(
+                "Rejected default_profile update: unknown profile '{}'",
+                default
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
 
     if let Some(base_url) = payload.base_url {
@@ -1111,13 +1418,16 @@ async fn api_config_update(
         let client = locked.client.clone();
         drop(locked);
 
-        match fetch_available_models(&client, &pnyx_config).await {
+        match fetch_available_models(&client, &pnyx_config, None).await {
             Ok(models) => {
                 let mut locked = state.write().await;
                 locked.available_models = models;
             }
             Err(e) => {
-                tracing::warn!("Failed to re-fetch available models signatures after config change: {}", e);
+                tracing::warn!(
+                    "Failed to re-fetch available models signatures after config change: {}",
+                    e
+                );
             }
         }
     }
@@ -1175,14 +1485,15 @@ async fn api_models_update(
                 tag.clone(),
                 LocalModel {
                     model_tag: tag.clone(),
-                    endpoint,
-                    model_name,
+                    endpoint: endpoint.clone(),
+                    model_name: model_name.clone(),
                     max_model_len,
-                    custom_api_path,
-                    custom_headers,
+                    custom_api_path: custom_api_path.clone(),
+                    custom_headers: custom_headers.clone(),
                 },
             );
-            locked.model_health.insert(tag, false); // unknown until next check
+            // Unknown until the next health check.
+            locked.model_health.insert(tag, false);
         }
         "remove" => {
             locked.config.models.remove(&payload.tag);
@@ -1211,19 +1522,83 @@ mod tests {
         ]
     }
 
+    fn single_render() -> ProfileRender {
+        ProfileRender {
+            profile: "default".to_string(),
+            models: models(),
+            base_url: "http://localhost:8080/default/v1".to_string(),
+            default_model: "PNYX/pocket_network".to_string(),
+        }
+    }
+
     #[test]
     fn opencode_config_includes_limit_when_known() {
-        let out = render_opencode_config("http://localhost:8080/v1", &models(), "PNYX/pocket_network", false);
+        let out = render_opencode_all(false, &[single_render()]);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["limit"]["context"], 131072);
-        assert_eq!(v["provider"]["pnyx-iris"]["models"]["PNYX/pocket_network"]["limit"]["output"], 32768);
-        assert!(v["provider"]["pnyx-iris"]["models"]["local-llama"].get("limit").is_none());
+        assert_eq!(
+            v["provider"]["pnyx-iris-default"]["models"]["PNYX/pocket_network"]["limit"]["context"],
+            131072
+        );
+        assert_eq!(
+            v["provider"]["pnyx-iris-default"]["models"]["PNYX/pocket_network"]["limit"]["output"],
+            32768
+        );
+        assert!(v["provider"]["pnyx-iris-default"]["models"]["local-llama"]
+            .get("limit")
+            .is_none());
     }
 
     #[test]
     fn hermes_config_includes_max_model_len_when_known() {
-        let out = render_hermes_config("http://localhost:8080/v1", &models(), "PNYX/pocket_network", false);
+        let out = render_hermes_all(false, &[single_render()]);
         assert!(out.contains("\"PNYX/pocket_network\": {max_model_len: 131072}"));
         assert!(out.contains("\"local-llama\": {}"));
+    }
+
+    #[test]
+    fn opencode_config_all_includes_each_profile() {
+        let renders = vec![
+            ProfileRender {
+                profile: "a".to_string(),
+                models: models(),
+                base_url: "http://localhost:8080/a/v1".to_string(),
+                default_model: "PNYX/pocket_network".to_string(),
+            },
+            ProfileRender {
+                profile: "b".to_string(),
+                models: vec![("only-b".to_string(), Some(8192))],
+                base_url: "http://localhost:8080/b/v1".to_string(),
+                default_model: "only-b".to_string(),
+            },
+        ];
+        let out = render_opencode_all(false, &renders);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(v["provider"]["pnyx-iris-a"]["models"]["PNYX/pocket_network"]["limit"]["context"] == 131072);
+        assert!(v["provider"]["pnyx-iris-b"]["models"]["only-b"]["limit"]["context"] == 8192);
+        // Profile "a" must not contain profile "b"'s model.
+        assert!(v["provider"]["pnyx-iris-a"]["models"].get("only-b").is_none());
+    }
+
+    #[test]
+    fn hermes_config_all_includes_each_profile() {
+        let renders = vec![
+            ProfileRender {
+                profile: "a".to_string(),
+                models: models(),
+                base_url: "http://localhost:8080/a/v1".to_string(),
+                default_model: "PNYX/pocket_network".to_string(),
+            },
+            ProfileRender {
+                profile: "b".to_string(),
+                models: vec![("only-b".to_string(), Some(8192))],
+                base_url: "http://localhost:8080/b/v1".to_string(),
+                default_model: "only-b".to_string(),
+            },
+        ];
+        let out = render_hermes_all(false, &renders);
+        assert!(out.contains("Iris (PNYX Sidecar - a)"));
+        assert!(out.contains("Iris (PNYX Sidecar - b)"));
+        assert!(out.contains("base_url: http://localhost:8080/a/v1"));
+        assert!(out.contains("base_url: http://localhost:8080/b/v1"));
     }
 }

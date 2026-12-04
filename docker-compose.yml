@@ -9,7 +9,9 @@ services:
     environment:
       - IRIS_CONFIG_PATH=/etc/iris-sidecar/config.yaml
       # Uncomment to override config values via environment variables:
-      # - PNYX_TOKEN=${PNYX_TOKEN}
+      # - PNYX_TOKEN=${PNYX_TOKEN}          # sets the "default" profile token
+      # - PNYX_TOKEN_WORKGROUP_A=${PNYX_TOKEN_WORKGROUP_A}  # sets a named profile token
+      # - PNYX_PROFILE=workgroup_a          # selects the active profile
       # - PNYX_IRIS_TOKEN=${PNYX_IRIS_TOKEN}
       # - IRIS_PORT=8080
       # Uncomment to lock the config for stateless deployments (Web UI becomes view-only,

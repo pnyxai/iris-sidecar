@@ -16,7 +16,7 @@
 mod config; // Configuration parsing (YAML, env vars)
 mod models; // Plain data structs (LocalModel, RelayData, Metrics)
 mod relay; // The core request handler and forwarding logic
-mod web;   // Admin dashboard + live config editor
+mod web; // Admin dashboard + live config editor
 
 use crate::config::Config;
 use crate::models::{LocalModel, Metrics};
@@ -58,19 +58,13 @@ fn main() -> Result<()> {
         tracing::info!("Loaded config");
 
         // 3. Build the list of local models directly from the YAML config.
-        let models = build_models_from_config(&config);
-        tracing::info!("Loaded {} local model(s) from config", models.len());
+        let models_map = build_models_from_config(&config);
+        tracing::info!("Loaded {} local model(s) from config", models_map.len());
 
-        // Convert the Vec<LocalModel> into a HashMap so we can look up models by name instantly.
-        let models_map: HashMap<String, LocalModel> = models
-            .into_iter()
-            .map(|m| (m.model_tag.clone(), m))
-            .collect();
-
-        // 3b. Validate fallback configuration if a specific model tag is requested
+        // 3b. Validate fallback configuration if a specific model tag is requested.
         if let Some(ref fallback) = config.iris.fallback {
             if fallback.fallback_model != "random" {
-                if !models_map.contains_key(&fallback.fallback_model) {
+                if !config.models.contains_key(&fallback.fallback_model) {
                     anyhow::bail!(
                         "Configured fallback_model '{}' is not listed in the models section",
                         fallback.fallback_model
@@ -80,13 +74,19 @@ fn main() -> Result<()> {
             tracing::info!("Fallback configured for model: {}", fallback.fallback_model);
         }
 
-        // 4. Build the shared mutable state that both servers will use
+        // 4. Build the shared mutable state that both servers will use.
+        let model_health: HashMap<String, bool> = config
+            .models
+            .keys()
+            .map(|tag| (tag.clone(), false))
+            .collect();
+
         let client = reqwest::Client::new();
         let shared = Arc::new(tokio::sync::RwLock::new(SharedState {
             client: client.clone(),
             config: config.clone(),
             models: models_map.clone(),
-            model_health: models_map.keys().map(|k| (k.clone(), false)).collect(),
+            model_health,
             last_health_check: None,
             metrics: Arc::new(Metrics::default()),
             available_models: Vec::new(),
@@ -101,14 +101,20 @@ fn main() -> Result<()> {
             let client = client.clone();
             let pnyx_config = config.pnyx.clone();
             async move {
-                match web::fetch_available_models(&client, &pnyx_config).await {
+                match web::fetch_available_models(&client, &pnyx_config, None).await {
                     Ok(models) => {
-                        tracing::info!("Loaded {} available models signatures from PNYX on startup", models.len());
+                        tracing::info!(
+                            "Loaded {} available models signatures from PNYX on startup",
+                            models.len()
+                        );
                         let mut locked = state.write().await;
                         locked.available_models = models;
                     }
                     Err(e) => {
-                        tracing::warn!("Failed to fetch available models signatures on startup: {}", e);
+                        tracing::warn!(
+                            "Failed to fetch available models signatures on startup: {}",
+                            e
+                        );
                     }
                 }
             }
@@ -125,7 +131,10 @@ fn main() -> Result<()> {
         let web_ui_cfg = config.iris.web_ui.as_ref().cloned();
         let web_ui_enabled = web_ui_cfg.as_ref().map(|c| c.enabled).unwrap_or(true);
         let web_ui_port = web_ui_cfg.as_ref().map(|c| c.port).unwrap_or(8081);
-        let web_ui_bind = web_ui_cfg.as_ref().map(|c| c.bind_address.clone()).unwrap_or_else(|| "0.0.0.0".to_string());
+        let web_ui_bind = web_ui_cfg
+            .as_ref()
+            .map(|c| c.bind_address.clone())
+            .unwrap_or_else(|| "0.0.0.0".to_string());
 
         let maybe_web_app = if web_ui_enabled {
             Some(web::build_router(shared.clone()))
@@ -140,7 +149,8 @@ fn main() -> Result<()> {
         let relay_server = axum::serve(relay_listener, relay_app);
 
         if let Some(web_app) = maybe_web_app {
-            let web_listener = tokio::net::TcpListener::bind(format!("{}:{}", web_ui_bind, web_ui_port)).await?;
+            let web_listener =
+                tokio::net::TcpListener::bind(format!("{}:{}", web_ui_bind, web_ui_port)).await?;
             tracing::info!("Iris web UI listening on {}", web_listener.local_addr()?);
             let web_server = axum::serve(web_listener, web_app);
             let (relay_res, web_res) = tokio::join!(relay_server, web_server);
@@ -160,19 +170,22 @@ fn main() -> Result<()> {
 // This function reads the `models:` section from the YAML config and converts
 // each entry into a `LocalModel` struct.
 // ──────────────────────────────────────────────────────────────
-fn build_models_from_config(config: &Config) -> Vec<LocalModel> {
-    let mut models = Vec::new();
-
-    for (name, cfg) in &config.models {
-        models.push(LocalModel {
-            model_tag: name.clone(),
-            endpoint: cfg.endpoint.clone(),
-            model_name: cfg.model_name.clone(),
-            max_model_len: cfg.max_model_len,
-            custom_api_path: cfg.custom_api_path.clone(),
-            custom_headers: cfg.custom_headers.clone(),
-        });
-    }
-
-    models
+fn build_models_from_config(config: &Config) -> HashMap<String, LocalModel> {
+    config
+        .models
+        .iter()
+        .map(|(name, cfg)| {
+            (
+                name.clone(),
+                LocalModel {
+                    model_tag: name.clone(),
+                    endpoint: cfg.endpoint.clone(),
+                    model_name: cfg.model_name.clone(),
+                    max_model_len: cfg.max_model_len,
+                    custom_api_path: cfg.custom_api_path.clone(),
+                    custom_headers: cfg.custom_headers.clone(),
+                },
+            )
+        })
+        .collect()
 }

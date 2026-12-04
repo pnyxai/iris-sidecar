@@ -34,13 +34,13 @@ use axum::{
 };
 
 // `http_body_util` provides helpers for reading request bodies as bytes
+use futures_core::Stream;
 use http_body_util::BodyExt;
 use rand::seq::SliceRandom;
 use reqwest::Client; // The HTTP client we use to call the gateway and local models
-use serde_json::json; // For picking a random healthy model
-use futures_core::Stream; // For the pass-through usage-tracking body stream
+use serde_json::json; // For picking a random healthy model and the pass-through usage-tracking body stream
 
-use crate::config::Config;
+use crate::config::{Config, PnyxConfig};
 use crate::models::{suppliers_header_value, LocalModel, Metrics, RelayData};
 use crate::web::SharedState;
 
@@ -157,11 +157,11 @@ struct UsageTeeStream<S> {
     ctx: LocalGenContext,
     is_sse: bool,
     status_code: u16,
-    line_buf: Vec<u8>,       // SSE: partial line across chunk boundaries
-    json_buf: Vec<u8>,       // non-streaming: buffered body (capped)
-    json_overflow: bool,     // body exceeded JSON_USAGE_CAP
+    line_buf: Vec<u8>,                // SSE: partial line across chunk boundaries
+    json_buf: Vec<u8>,                // non-streaming: buffered body (capped)
+    json_overflow: bool,              // body exceeded JSON_USAGE_CAP
     usage: Option<serde_json::Value>, // last `usage` object seen (SSE)
-    ttft_ms: Option<u64>,    // time of first content token vs local_call_start
+    ttft_ms: Option<u64>,             // time of first content token vs local_call_start
     finalized: bool,
 }
 
@@ -234,7 +234,11 @@ impl<S> UsageTeeStream<S> {
         }
         self.finalized = true;
 
-        let generation_ms = Some(Instant::now().duration_since(self.ctx.local_call_start).as_millis() as u64);
+        let generation_ms = Some(
+            Instant::now()
+                .duration_since(self.ctx.local_call_start)
+                .as_millis() as u64,
+        );
 
         // Resolve the usage object: SSE captured it incrementally; for a
         // non-streaming body we parse the (capped) buffer now.
@@ -250,7 +254,9 @@ impl<S> UsageTeeStream<S> {
         let (prompt, completion, cached) = extract_usage(usage_val.as_ref());
 
         // Tokens are recorded on every local generation (decision #1).
-        self.ctx.metrics.record_local_usage(prompt, completion, cached);
+        self.ctx
+            .metrics
+            .record_local_usage(prompt, completion, cached);
 
         // If the gateway never sent a trace id we cannot correlate the report,
         // so record ALL times as ignore-me (-1); otherwise record measured ones.
@@ -270,7 +276,9 @@ impl<S> UsageTeeStream<S> {
     }
 }
 
-impl<S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + 'static> Stream for UsageTeeStream<S> {
+impl<S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + 'static> Stream
+    for UsageTeeStream<S>
+{
     type Item = Result<bytes::Bytes, reqwest::Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -323,7 +331,12 @@ fn stream_local_response(resp: reqwest::Response, ctx: LocalGenContext) -> Respo
         builder = builder.header(key.as_str(), value.as_bytes());
     }
 
-    let body = Body::from_stream(UsageTeeStream::new(resp.bytes_stream(), ctx, is_sse, status_code));
+    let body = Body::from_stream(UsageTeeStream::new(
+        resp.bytes_stream(),
+        ctx,
+        is_sse,
+        status_code,
+    ));
     builder.body(body).unwrap()
 }
 
@@ -447,6 +460,33 @@ fn report_local_usage(ctx: &LocalGenContext, payload: serde_json::Value) {
 }
 
 // ──────────────────────────────────────────────────────────────
+// extract_profile_from_path
+// ──────────────────────────────────────────────────────────────
+// The active profile is addressed by prefixing the URL path, e.g.
+// `/<profile>/v1/chat/completions`. This helper inspects the first path
+// segment: if it matches a configured PNYX profile token key, it returns that
+// profile *and* a "clean" path with the profile prefix stripped (so the request
+// can be forwarded to the gateway and the local model without the profile
+// segment). When no profile is present in the path, the original path is
+// returned unchanged and the profile is `None` (the caller then falls back to
+// `default_profile`).
+// ──────────────────────────────────────────────────────────────
+fn extract_profile_from_path(path: &str, pnyx: &PnyxConfig) -> (Option<String>, String) {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(&first) = segments.first() {
+        if pnyx.is_known_profile(first) {
+            let clean_path = if segments.len() > 1 {
+                format!("/{}", segments[1..].join("/"))
+            } else {
+                "/".to_string()
+            };
+            return (Some(first.to_string()), clean_path);
+        }
+    }
+    (None, path.to_string())
+}
+
+// ──────────────────────────────────────────────────────────────
 // call_local_model
 // ──────────────────────────────────────────────────────────────
 // Sends a JSON payload to a local model, overriding the `model` field
@@ -458,13 +498,13 @@ async fn call_local_model(
     parts: &axum::http::request::Parts,
     mut payload: serde_json::Value,
     model: &LocalModel,
+    clean_path: &str,
 ) -> Result<reqwest::Response, StatusCode> {
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), json!(model.model_name));
     }
 
-    let path = parts.uri.path();
-    let local_path = model.custom_api_path.as_deref().unwrap_or(path);
+    let local_path = model.custom_api_path.as_deref().unwrap_or(clean_path);
     let local_url = format!("{}{}", model.endpoint.trim_end_matches('/'), local_path);
 
     let request = client
@@ -517,6 +557,7 @@ async fn try_fallback(
     gateway_traces_url: &str,
     access_token: &str,
     trace_router: Option<String>,
+    clean_path: &str,
 ) -> Result<Response, StatusCode> {
     let fallback_cfg = config.iris.fallback.as_ref().unwrap();
 
@@ -551,7 +592,7 @@ async fn try_fallback(
     })?;
 
     let local_call_start = Instant::now();
-    let local_resp = call_local_model(client, parts, payload, model).await?;
+    let local_resp = call_local_model(client, parts, payload, model, clean_path).await?;
     let ctx = LocalGenContext {
         metrics: metrics.clone(),
         client: client.clone(),
@@ -605,9 +646,8 @@ async fn read_gateway_error_body(
             ERROR_BODY_CAP
         );
     }
-    Ok(serde_json::from_slice::<serde_json::Value>(&buf).unwrap_or_else(|_| {
-        serde_json::Value::String(String::from_utf8_lossy(&buf).to_string())
-    }))
+    Ok(serde_json::from_slice::<serde_json::Value>(&buf)
+        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&buf).to_string())))
 }
 
 /// Extract the informative message from a gateway error body: `error.message`
@@ -720,17 +760,25 @@ pub async fn relay(
 
     // Remember the path and query string so we can reconstruct the upstream URL
     let path = parts.uri.path();
+
+    // Determine the active profile from the URL path.
+    let (path_profile, clean_path) = extract_profile_from_path(path, &config.pnyx);
+    let profile: String = path_profile.unwrap_or_else(|| config.pnyx.default_profile.clone());
     let query = parts
         .uri
         .query()
-        .map(|q| format!("?{}", q)) // If there is a query, prepend `?`
-        .unwrap_or_default(); // Otherwise use an empty string
+        .map(|q| format!("?{}", q))
+        .unwrap_or_default();
 
     // ── Step 3: Prepare the request to the PNYX gateway ──
+    // Local models are global and shared across every profile, so the full model
+    // map is used regardless of which profile token was selected for this request.
+    let profile_models: HashMap<String, LocalModel> = models.clone();
+
     let gateway_url = config.pnyx.gateway_relay_url();
     let gateway_base = gateway_url.trim_end_matches('/').to_string();
     let gateway_traces_url = config.pnyx.gateway_traces_url();
-    let upstream_url = format!("{}{}{}", gateway_base, path, query);
+    let upstream_url = format!("{}{}{}", gateway_base, clean_path, query);
 
     // Start with a fresh header map for the upstream request
     let mut upstream_headers = HeaderMap::new();
@@ -750,25 +798,28 @@ pub async fn relay(
     // Add the header that tells the gateway: "this request came from a side-car"
     upstream_headers.insert("Pnyx-Sidecar-Request", HeaderValue::from_static("true"));
 
-    // Check local model health and, if any are up, tell the gateway which are available
-    let healthy = get_healthy_models(&client, &models).await;
+    // Propagate the resolved profile so the gateway has explicit context about
+    // which profile Iris used for token/config selection.
+    upstream_headers.insert(
+        "Pnyx-Profile",
+        HeaderValue::from_str(&profile).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
 
-    // Update shared model health cache so the UI is fresh
+    // Check local model health and, if any are up, tell the gateway which are available
+    let healthy = get_healthy_models(&client, &profile_models).await;
+
+    // Update shared model health cache so the UI is fresh.
     {
+        let tags: Vec<String> = state.read().await.models.keys().cloned().collect();
         let mut guard = state.write().await;
-        for tag in &healthy {
-            guard.model_health.insert(tag.clone(), true);
-        }
-        for (tag, _) in &models {
-            if !healthy.contains(tag) {
-                guard.model_health.insert(tag.clone(), false);
-            }
+        for tag in tags {
+            guard.model_health.insert(tag.clone(), healthy.contains(&tag));
         }
     }
 
     if !healthy.is_empty() {
         // e.g. "model-a;131072,model-b;32768"
-        let value = suppliers_header_value(&models, &healthy);
+        let value = suppliers_header_value(&profile_models, &healthy);
         if !value.is_empty() {
             upstream_headers.insert(
                 "Pnyx-Local-Suppliers",
@@ -777,11 +828,14 @@ pub async fn relay(
         }
     }
 
-    // Attach the PNYX access token (from YAML or PNYX_TOKEN env var)
+    // Attach the PNYX access token, selected via the resolved profile.
     upstream_headers.insert(
         "Authorization",
-        HeaderValue::from_str(&format!("Bearer {}", config.pnyx.access_token))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        HeaderValue::from_str(&format!(
+            "Bearer {}",
+            config.pnyx.access_token(Some(&profile))
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
 
     // Build the reqwest request object
@@ -812,15 +866,16 @@ pub async fn relay(
                 tracing::debug!("Falling back to local");
                 let resp = try_fallback(
                     &config,
-                    &models,
+                    &profile_models,
                     &client,
                     &parts,
                     &body_bytes,
                     &healthy,
                     &metrics,
                     &gateway_traces_url,
-                    &config.pnyx.access_token,
+                    config.pnyx.access_token(Some(&profile)),
                     None,
+                    &clean_path,
                 )
                 .await;
                 if let Ok(ref _r) = resp {
@@ -860,15 +915,16 @@ pub async fn relay(
         if status.is_server_error() && should_fallback(&config, &healthy) {
             let resp = try_fallback(
                 &config,
-                &models,
+                &profile_models,
                 &client,
                 &parts,
                 &body_bytes,
                 &healthy,
                 &metrics,
                 &gateway_traces_url,
-                &config.pnyx.access_token,
+                config.pnyx.access_token(Some(&profile)),
                 trace_router.clone(),
+                &clean_path,
             )
             .await;
             if let Ok(ref _r) = resp {
@@ -952,8 +1008,8 @@ pub async fn relay(
         obj.remove("relay_data");
     }
 
-    // d) Look up the model in our local map using the tag from the gateway
-    let model = models.get(&relay_data.model_tag).ok_or_else(|| {
+    // d) Look up the model in the global (shared) model map.
+    let model = profile_models.get(&relay_data.model_tag).ok_or_else(|| {
         tracing::error!(
             "Missing local model '{}'. This is unexpected.",
             relay_data.model_tag
@@ -967,12 +1023,13 @@ pub async fn relay(
     let routing_ms = gateway_resp_at.map(|at| at.duration_since(start).as_millis() as u64);
 
     let local_call_start = Instant::now();
-    let local_resp = call_local_model(&client, &parts, payload, model).await?;
+    let local_resp = call_local_model(&client, &parts, payload, model, &clean_path).await?;
+
     let ctx = LocalGenContext {
         metrics: metrics.clone(),
         client: client.clone(),
         gateway_traces_url: gateway_traces_url.clone(),
-        access_token: config.pnyx.access_token.clone(),
+        access_token: config.pnyx.access_token(Some(&profile)).to_string(),
         model_tag: relay_data.model_tag.clone(),
         local_call_start,
         routing_ms,
@@ -1041,13 +1098,15 @@ mod tests {
 
     #[test]
     fn first_token_present_detects_content_variants() {
-        let role = serde_json::json!({ "choices": [{ "delta": { "role": "assistant", "content": "" } }] });
+        let role =
+            serde_json::json!({ "choices": [{ "delta": { "role": "assistant", "content": "" } }] });
         assert!(!first_token_present(&role));
 
         let content = serde_json::json!({ "choices": [{ "delta": { "content": "hi" } }] });
         assert!(first_token_present(&content));
 
-        let tools = serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0 }] } }] });
+        let tools =
+            serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0 }] } }] });
         assert!(first_token_present(&tools));
 
         let text = serde_json::json!({ "choices": [{ "text": "abc" }] });
@@ -1072,7 +1131,8 @@ mod tests {
     #[tokio::test]
     async fn nonstreaming_tee_records_tokens_and_ignores_ttft() {
         let m = Arc::new(Metrics::default());
-        let mut tee = UsageTeeStream::new(NullStream, test_ctx(m.clone(), Some("trace-1")), false, 200);
+        let mut tee =
+            UsageTeeStream::new(NullStream, test_ctx(m.clone(), Some("trace-1")), false, 200);
         let body =
             br#"{"usage":{"prompt_tokens":120,"completion_tokens":128,"prompt_tokens_details":{"cached_tokens":30}}}"#;
         tee.consume(body, Instant::now());
@@ -1109,7 +1169,8 @@ mod tests {
     #[tokio::test]
     async fn streaming_sse_split_across_chunks_captures_usage_and_ttft() {
         let m = Arc::new(Metrics::default());
-        let mut tee = UsageTeeStream::new(NullStream, test_ctx(m.clone(), Some("trace-2")), true, 200);
+        let mut tee =
+            UsageTeeStream::new(NullStream, test_ctx(m.clone(), Some("trace-2")), true, 200);
 
         // A data line split across two chunks (no newline in the first chunk).
         let part1 = br#"data: {"choices":[{"delta":{"content":"hi"}}]}"#;
@@ -1191,7 +1252,8 @@ mod tests {
 
     #[test]
     fn gateway_error_message_extracts_openai_and_flat_shapes() {
-        let openai = serde_json::json!({ "error": { "message": "bad model", "type": "invalid_request" } });
+        let openai =
+            serde_json::json!({ "error": { "message": "bad model", "type": "invalid_request" } });
         assert_eq!(gateway_error_message(&openai), Some("bad model"));
 
         let bare_error = serde_json::json!({ "error": "nope" });
@@ -1212,15 +1274,30 @@ mod tests {
 
     #[test]
     fn gateway_error_hint_maps_statuses() {
-        assert_eq!(gateway_error_hint(StatusCode::BAD_REQUEST), "Sidecar misconfigured.");
-        assert_eq!(gateway_error_hint(StatusCode::UNAUTHORIZED), "Sidecar token unauthorized.");
+        assert_eq!(
+            gateway_error_hint(StatusCode::BAD_REQUEST),
+            "Sidecar misconfigured."
+        );
+        assert_eq!(
+            gateway_error_hint(StatusCode::UNAUTHORIZED),
+            "Sidecar token unauthorized."
+        );
         assert_eq!(
             gateway_error_hint(StatusCode::PAYMENT_REQUIRED),
             "Insufficient credits / payment required at the gateway."
         );
-        assert_eq!(gateway_error_hint(StatusCode::TOO_MANY_REQUESTS), "Rate limited by the gateway.");
-        assert_eq!(gateway_error_hint(StatusCode::INTERNAL_SERVER_ERROR), "Gateway unavailable.");
-        assert_eq!(gateway_error_hint(StatusCode::IM_A_TEAPOT), "Gateway rejected the request.");
+        assert_eq!(
+            gateway_error_hint(StatusCode::TOO_MANY_REQUESTS),
+            "Rate limited by the gateway."
+        );
+        assert_eq!(
+            gateway_error_hint(StatusCode::INTERNAL_SERVER_ERROR),
+            "Gateway unavailable."
+        );
+        assert_eq!(
+            gateway_error_hint(StatusCode::IM_A_TEAPOT),
+            "Gateway rejected the request."
+        );
     }
 
     #[test]
