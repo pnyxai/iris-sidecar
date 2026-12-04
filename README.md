@@ -43,7 +43,15 @@ You can override the path with the `IRIS_CONFIG_PATH` environment variable.
 
 ```yaml
 pnyx:
-  access_token: "your-pnyx-token"
+  # Named tokens per pnyx profile.
+  profile_tokens:
+    default: "your-pnyx-token"
+    # workgroup-a: "another-pnyx-token"
+  # Default profile to be used if none is set using the call path
+  default_profile: "default"
+  # Backward-compatible fallback: a single `access_token` is treated as the
+  # "default" profile entry. Prefer `profile_tokens` for multi-profile setups.
+  # access_token: "your-pnyx-token"
   # Optional: defaults to "https://gateway.pnyxai.com"
   # base_url: "https://gateway.pnyxai.com"
   # Optional: defaults to "text-generation"
@@ -86,7 +94,9 @@ models:
 | Variable | Description |
 |----------|-------------|
 | `IRIS_CONFIG_PATH` | Path to the YAML configuration file. |
-| `PNYX_TOKEN` | Overrides `pnyx.access_token` from the config. |
+| `PNYX_TOKEN` | Overrides the `default` profile token (`pnyx.profile_tokens.default`). |
+| `PNYX_TOKEN_<PROFILE>` | Overrides the token for `<profile>` (e.g. `PNYX_TOKEN_WORKGROUP_A`). Profile names are lowercased. |
+| `PNYX_PROFILE` | Selects the active profile by setting `pnyx.default_profile` (must match a key in `pnyx.profile_tokens`). |
 | `PNYX_IRIS_TOKEN` | Overrides `iris.token` from the config. |
 | `IRIS_PORT` | Overrides `iris.port` from the config. |
 | `IRIS_CONFIG_READONLY` | When `true` (default `false`), the config becomes read-only for stateless deployments. The Web UI hides all config-mutating controls (add/remove model, update token, save fallback) and the `/api/config` and `/api/models` endpoints return `403 Forbidden`. `config.yaml` is never written. |

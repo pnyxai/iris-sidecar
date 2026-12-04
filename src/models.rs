@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // request Iris makes to this model, including health checks. This is useful
 // for authorization tokens or any other endpoint-specific headers.
 //
-// `max_model_len` is the model's context length in tokens. 
+// `max_model_len` is the model's context length in tokens.
 // ──────────────────────────────────────────────────────────────
 #[derive(Debug, Clone)]
 pub struct LocalModel {
@@ -105,7 +105,7 @@ pub fn suppliers_header_value(
 // When the gateway responds with `Pnyx-Local-Request: true`, the JSON body
 // contains a top-level field called `relay_data`. This struct maps that field.
 //
-// The gateway now sends ONLY the `model_tag` field. Iris uses this tag as
+// The gateway sends ONLY the `model_tag` field. Iris uses this tag as
 // the key to look up the full model configuration (endpoint, model_name, etc.)
 // in its own local `HashMap`.
 //
@@ -116,7 +116,7 @@ pub fn suppliers_header_value(
 // ──────────────────────────────────────────────────────────────
 #[derive(Debug, Clone)]
 pub struct RelayData {
-    pub model_tag: String, // The key to look up the model in Iris's local config
+    pub model_tag: String, // The key to look up the model in the resolved profile's config
 }
 
 impl RelayData {
@@ -215,7 +215,8 @@ impl Default for Metrics {
 impl Metrics {
     pub fn record_local(&self, duration_ms: u64) {
         self.local_requests.fetch_add(1, Ordering::Relaxed);
-        self.local_total_ms.fetch_add(duration_ms, Ordering::Relaxed);
+        self.local_total_ms
+            .fetch_add(duration_ms, Ordering::Relaxed);
     }
 
     pub fn record_pnyx(&self, duration_ms: u64) {
@@ -237,7 +238,12 @@ impl Metrics {
 
     /// Record one OpenAI token-usage reading. `None` marks the field as
     /// absent: it bumps the ignored counter and is NOT added to the sum.
-    pub fn record_local_usage(&self, prompt: Option<u64>, completion: Option<u64>, cached: Option<u64>) {
+    pub fn record_local_usage(
+        &self,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        cached: Option<u64>,
+    ) {
         let add = |sum: &AtomicU64, ign: &AtomicU64, v: Option<u64>| match v {
             Some(x) => {
                 sum.fetch_add(x, Ordering::Relaxed);
@@ -265,7 +271,12 @@ impl Metrics {
 
     /// Record one generation's timing set. Increments the shared observation
     /// count exactly once. `None` = ignore-me (`-1`), counted but not summed.
-    pub fn record_local_times(&self, routing: Option<u64>, ttft: Option<u64>, generation: Option<u64>) {
+    pub fn record_local_times(
+        &self,
+        routing: Option<u64>,
+        ttft: Option<u64>,
+        generation: Option<u64>,
+    ) {
         self.local_observations.fetch_add(1, Ordering::Relaxed);
         let add = |sum: &AtomicU64, ign: &AtomicU64, v: Option<u64>| match v {
             Some(x) => {
@@ -275,7 +286,11 @@ impl Metrics {
                 ign.fetch_add(1, Ordering::Relaxed);
             }
         };
-        add(&self.local_routing_ms_sum, &self.local_routing_ms_ignored, routing);
+        add(
+            &self.local_routing_ms_sum,
+            &self.local_routing_ms_ignored,
+            routing,
+        );
         add(&self.local_ttft_ms_sum, &self.local_ttft_ms_ignored, ttft);
         add(
             &self.local_generation_ms_sum,
@@ -295,7 +310,10 @@ impl Metrics {
     }
 
     pub fn prompt_tokens_stats(&self) -> FieldStats {
-        self.field(&self.local_prompt_tokens_sum, &self.local_prompt_tokens_ignored)
+        self.field(
+            &self.local_prompt_tokens_sum,
+            &self.local_prompt_tokens_ignored,
+        )
     }
 
     pub fn completion_tokens_stats(&self) -> FieldStats {
@@ -306,7 +324,10 @@ impl Metrics {
     }
 
     pub fn cached_tokens_stats(&self) -> FieldStats {
-        self.field(&self.local_cached_tokens_sum, &self.local_cached_tokens_ignored)
+        self.field(
+            &self.local_cached_tokens_sum,
+            &self.local_cached_tokens_ignored,
+        )
     }
 
     pub fn routing_stats(&self) -> FieldStats {
@@ -374,14 +395,20 @@ mod tests {
 
         // Unknown tags are skipped; empty input yields empty string.
         let healthy_with_unknown = vec!["model-x".to_string(), "model-b".to_string()];
-        assert_eq!(suppliers_header_value(&models, &healthy_with_unknown), "model-b;32768");
+        assert_eq!(
+            suppliers_header_value(&models, &healthy_with_unknown),
+            "model-b;32768"
+        );
         assert_eq!(suppliers_header_value(&models, &[]), "");
     }
 
     #[test]
     fn applies_custom_headers_to_requests() {
         let mut headers = std::collections::HashMap::new();
-        headers.insert("Authorization".to_string(), "Bearer local-token".to_string());
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer local-token".to_string(),
+        );
         let model = test_model(headers);
 
         let request = model
