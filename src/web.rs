@@ -543,14 +543,6 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
 <div class="card">
   <h2>Configuration <span id="readonly-badge" class="badge badge-readonly" style="display:none">Read-only</span></h2>
-  <div class="row" id="token-row">
-    <label>PNYX Access Token:</label>
-    <input type="password" id="token-input" size="40" placeholder="(hidden)" />
-    <button onclick="saveToken()">Update Token</button>
-  </div>
-  <div class="row" id="token-help-row" style="margin-top: -0.3rem; font-size: 0.85rem;">
-    <a href="https://app.pnyxai.com" target="_blank" style="color: var(--accent); text-decoration: none;">Don't have a token? Create an account</a>
-  </div>
   <div class="row">
     <label>Fallback on gateway error:</label>
     <input type="checkbox" id="fallback-enabled" />
@@ -560,28 +552,30 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </select>
     <button id="save-fallback-btn" onclick="saveFallback()">Save Fallback</button>
   </div>
-</div>
-
-<div class="card">
-  <h2>PNYX Profiles</h2>
+  <h3>PNYX Profiles</h3>
   <table id="profiles-table">
     <thead><tr><th>Profile</th><th>Token</th><th>Default</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
-  <h3>Add Profile</h3>
+  <div id="add-profile-section">
+  <h3>Add PNYX Profile Token</h3>
   <div class="row">
     <label>Name <span class="tooltip" data-tip="The profile key used to select this token (e.g. default, work).">(?)</span></label>
     <input id="new-profile-name" placeholder="profile-name" />
     <label>Token <span class="tooltip" data-tip="The PNYX workgroup token for this profile.">(?)</span></label>
     <input id="new-profile-token" type="password" size="40" placeholder="(hidden)" />
-    <button id="add-profile-btn" onclick="addProfile()">Add Profile</button>
+    <button id="add-profile-btn" onclick="addProfile()">Add PNYX Profile Token</button>
+  </div>
+  <div class="row" style="margin-top: -0.3rem; font-size: 0.85rem;">
+    <a href="https://app.pnyxai.com" target="_blank" style="color: var(--accent); text-decoration: none;">Don't have a token? Create an account</a>
+  </div>
   </div>
 </div>
 
 <div class="card">
   <h2>Local Models</h2>
   <table id="models-table">
-    <thead><tr><th>Profile</th><th>PNYX Reference Tag</th><th>PNYX Remote Configured</th><th>Endpoint</th><th>Model Name</th><th>Max Model Len</th><th>Custom API Path</th><th>Custom Headers</th><th></th></tr></thead>
+    <thead><tr><th>Profile</th><th>PNYX Reference Tag</th><th>PNYX Remote Configured</th><th>Endpoint</th><th>Model Name</th><th>Max Model Len</th><th>Input Cost</th><th>Output Cost</th><th>Cache Cost</th><th>Custom API Path</th><th>Custom Headers</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
   <div id="add-model-section">
@@ -604,9 +598,19 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <input id="new-max-model-len" type="number" min="1" step="1" placeholder="32768" />
   </div>
   <div class="row">
+    <label>Model Costs <span class="tooltip" data-tip="Optional: USD per 1M tokens. Unset costs are advertised as 0.">(?)</span></label>
+    <label class="mono">input</label>
+    <input id="new-cost-input" type="number" min="0" step="any" placeholder="0" size="8" />
+    <label class="mono">output</label>
+    <input id="new-cost-output" type="number" min="0" step="any" placeholder="0" size="8" />
+    <label class="mono">cache</label>
+    <input id="new-cost-cache" type="number" min="0" step="any" placeholder="0" size="8" />
+  </div>
+  <div class="row">
     <label>Custom API Path <span class="tooltip" data-tip="Only needed if your endpoint does not serve /v1. Provide the actual path it supports for OpenAI-style calls.">(?)</span></label>
     <input id="new-custom-path" placeholder="/v1/chat/completions (optional)" />
   </div>
+
   <div class="row">
     <label>Custom Headers <span class="tooltip" data-tip="Optional JSON object of headers sent on generation and health-check requests, e.g. an Authorization token.">(?)</span></label>
     <input id="new-custom-headers" size="50" placeholder='{"Authorization":"Bearer local-token"} (optional)' />
@@ -746,7 +750,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     const availableSet = new Set(availableModels);
 
     if (configured.length === 0) {
-      tbody.insertAdjacentHTML('beforeend', '<tr><td colspan="9">No local models configured.</td></tr>');
+      tbody.insertAdjacentHTML('beforeend', '<tr><td colspan="12">No local models configured.</td></tr>');
     }
     for (const { tag, m } of configured) {
       const isLocalBackend = localBackendIds.has(tag);
@@ -756,7 +760,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       const removeCell = currentConfig && currentConfig.read_only
         ? ''
         : `<td><button onclick="removeModel('${escapeHtml(tag)}')">Remove</button></td>`;
-      tbody.insertAdjacentHTML('beforeend', `<tr><td>${escapeHtml(tag)}${badge}</td><td style="text-align:center">${configuredMark}</td><td>${escapeHtml(m.endpoint)}</td><td>${escapeHtml(m.model_name)}</td><td>${escapeHtml(m.max_model_len ?? '')}</td><td>${escapeHtml(m.custom_api_path || '')}</td><td>${escapeHtml(Object.keys(m.custom_headers || {}).join(', '))}</td>${removeCell}</tr>`);
+      tbody.insertAdjacentHTML('beforeend', `<tr><td>${escapeHtml(tag)}${badge}</td><td style="text-align:center">${configuredMark}</td><td>${escapeHtml(m.endpoint)}</td><td>${escapeHtml(m.model_name)}</td><td>${escapeHtml(m.max_model_len ?? '')}</td><td>${escapeHtml(m.input ?? 0)}</td><td>${escapeHtml(m.output ?? 0)}</td><td>${escapeHtml(m.cache ?? 0)}</td><td>${escapeHtml(m.custom_api_path || '')}</td><td>${escapeHtml(Object.keys(m.custom_headers || {}).join(', '))}</td>${removeCell}</tr>`);
     }
 
     const routerTbody = document.querySelector('#router-models-table tbody');
@@ -873,16 +877,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   function applyReadOnly(readOnly) {
     const badge = document.getElementById('readonly-badge');
-    const tokenRow = document.getElementById('token-row');
-    const tokenHelpRow = document.getElementById('token-help-row');
+    const addProfileSection = document.getElementById('add-profile-section');
     const saveFallbackBtn = document.getElementById('save-fallback-btn');
     const fallbackEnabled = document.getElementById('fallback-enabled');
     const fallbackModel = document.getElementById('fallback-model');
     const addSection = document.getElementById('add-model-section');
 
     badge.style.display = readOnly ? 'inline-block' : 'none';
-    tokenRow.classList.toggle('hide-readonly', readOnly);
-    tokenHelpRow.classList.toggle('hide-readonly', readOnly);
+    addProfileSection.classList.toggle('hide-readonly', readOnly);
     saveFallbackBtn.classList.toggle('hide-readonly', readOnly);
     addSection.classList.toggle('hide-readonly', readOnly);
     fallbackEnabled.disabled = readOnly;
@@ -906,10 +908,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       document.getElementById('fallback-enabled').checked = !!(fb && fb.on_gateway_error);
       const sel = document.getElementById('fallback-model');
       sel.innerHTML = '<option value="random">Random</option>';
-      const allTags = new Set();
-      for (const models of Object.values(d.models || {})) {
-        for (const tag of Object.keys(models || {})) allTags.add(tag);
-      }
+      const allTags = Object.keys(d.models || {});
       for (const tag of allTags) {
         sel.insertAdjacentHTML('beforeend', `<option value="${tag}">${tag}</option>`);
       }
@@ -994,18 +993,6 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     else showMsg('Failed to set default profile', false);
   }
 
-  async function saveToken() {
-    const token = document.getElementById('token-input').value;
-    if (!token) return showMsg('Enter a token', false);
-    const r = await fetch('/api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({pnyx_access_token: token}) });
-    if (r.ok) {
-      showMsg('Token updated');
-      document.getElementById('token-input').value = '';
-      await loadConfig();
-    }
-    else showMsg('Failed to update token', false);
-  }
-
   async function saveFallback() {
     const enabled = document.getElementById('fallback-enabled').checked;
     const model = document.getElementById('fallback-model').value;
@@ -1024,9 +1011,16 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     const maxModelLenRaw = document.getElementById('new-max-model-len').value.trim();
     const max_model_len = Number(maxModelLenRaw);
     const custom_api_path = document.getElementById('new-custom-path').value.trim() || null;
+    const input = Number(document.getElementById('new-cost-input').value.trim() || 0);
+    const output = Number(document.getElementById('new-cost-output').value.trim() || 0);
+    const cache = Number(document.getElementById('new-cost-cache').value.trim() || 0);
     if (!Number.isInteger(max_model_len) || max_model_len <= 0) {
       return showMsg('Max Model Length must be a positive whole number of tokens', false);
     }
+    if (![input, output, cache].every(Number.isFinite) || [input, output, cache].some(v => v < 0)) {
+      return showMsg('Model costs must be non-negative numbers (USD per 1M tokens)', false);
+    }
+
     const headersRaw = document.getElementById('new-custom-headers').value.trim();
     let custom_headers = {};
     if (headersRaw) {
@@ -1040,7 +1034,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       }
     }
     if (!tag || !endpoint || !model_name) return showMsg('Fill all required fields', false);
-    const r = await fetch('/api/models', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action:'add', tag, endpoint, model_name, max_model_len, custom_api_path, custom_headers}) });
+    const r = await fetch('/api/models', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action:'add', tag, endpoint, model_name, max_model_len, input, output, cache, custom_api_path, custom_headers}) });
     if (r.ok) { showMsg('Model added'); await loadConfig(); }
     else showMsg('Failed to add model', false);
   }
@@ -1312,7 +1306,6 @@ async fn api_config(State(state): State<WebState>) -> Json<serde_json::Value> {
 
 #[derive(Debug, Deserialize)]
 struct ConfigUpdate {
-    pnyx_access_token: Option<String>,
     default_profile: Option<String>,
     add_profile: Option<ProfileAdd>,
     remove_profile: Option<String>,
@@ -1343,11 +1336,6 @@ async fn api_config_update(
         return Err(StatusCode::FORBIDDEN);
     }
     let mut service_changed = false;
-
-    if let Some(token) = payload.pnyx_access_token {
-        let profile = locked.config.pnyx.default_profile.clone();
-        locked.config.pnyx.profile_tokens.insert(profile, token);
-    }
 
     if let Some(add) = payload.add_profile {
         let name = add.name.trim().to_string();
@@ -1445,6 +1433,9 @@ struct ModelUpdate {
     endpoint: Option<String>,
     model_name: Option<String>,
     max_model_len: Option<u64>,
+    input: Option<f64>,
+    output: Option<f64>,
+    cache: Option<f64>,
     custom_api_path: Option<String>,
     custom_headers: Option<HashMap<String, String>>,
 }
@@ -1467,6 +1458,15 @@ async fn api_models_update(
             if max_model_len == 0 {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            let input = payload.input.unwrap_or(0.0);
+            let output = payload.output.unwrap_or(0.0);
+            let cache = payload.cache.unwrap_or(0.0);
+            if ![input, output, cache]
+                .into_iter()
+                .all(crate::config::is_valid_cost)
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
             let custom_api_path = payload.custom_api_path;
             let custom_headers = payload.custom_headers.unwrap_or_default();
 
@@ -1477,6 +1477,9 @@ async fn api_models_update(
                     endpoint: endpoint.clone(),
                     model_name: model_name.clone(),
                     max_model_len,
+                    input,
+                    output,
+                    cache,
                     custom_api_path: custom_api_path.clone(),
                     custom_headers: custom_headers.clone(),
                 },
@@ -1488,6 +1491,9 @@ async fn api_models_update(
                     endpoint: endpoint.clone(),
                     model_name: model_name.clone(),
                     max_model_len,
+                    input,
+                    output,
+                    cache,
                     custom_api_path: custom_api_path.clone(),
                     custom_headers: custom_headers.clone(),
                 },
@@ -1573,10 +1579,15 @@ mod tests {
         ];
         let out = render_opencode_all(false, &renders);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert!(v["provider"]["pnyx-iris-a"]["models"]["PNYX/pocket_network"]["limit"]["context"] == 131072);
+        assert!(
+            v["provider"]["pnyx-iris-a"]["models"]["PNYX/pocket_network"]["limit"]["context"]
+                == 131072
+        );
         assert!(v["provider"]["pnyx-iris-b"]["models"]["only-b"]["limit"]["context"] == 8192);
         // Profile "a" must not contain profile "b"'s model.
-        assert!(v["provider"]["pnyx-iris-a"]["models"].get("only-b").is_none());
+        assert!(v["provider"]["pnyx-iris-a"]["models"]
+            .get("only-b")
+            .is_none());
     }
 
     #[test]

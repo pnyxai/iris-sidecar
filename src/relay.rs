@@ -7,7 +7,7 @@
 //   2. Check which local models are currently healthy.
 //   3. Forward the request to the PNYX gateway, adding:
 //      • `Pnyx-Sidecar-Request: true` (tells the gateway this is a side-car)
-//      • `Pnyx-Local-Suppliers: <model1>;<context-len-1>,<model2>;<context-len-2>`
+//      • `Pnyx-Local-Suppliers: <model1>;<context-len-1>;<input>;<output>;<cache>,...`
 //        (tells the gateway which local models are available and healthy
 //        right now, along with each model's context length in tokens)
 //   4. Read the gateway response.
@@ -53,7 +53,8 @@ use crate::web::SharedState;
 // This function runs *on-demand* (per request).
 // It returns a list of model names that DID respond with HTTP 200.
 // The caller attaches these to the `Pnyx-Local-Suppliers` header as
-// `<tag>;<max_model_len>` entries (see `suppliers_header_value`).
+// `<tag>;<max_model_len>;<input>;<output>;<cache>` entries (see
+// `suppliers_header_value`).
 //
 // Arguments:
 //   • `client` – the shared reqwest HTTP client
@@ -813,7 +814,9 @@ pub async fn relay(
         let tags: Vec<String> = state.read().await.models.keys().cloned().collect();
         let mut guard = state.write().await;
         for tag in tags {
-            guard.model_health.insert(tag.clone(), healthy.contains(&tag));
+            guard
+                .model_health
+                .insert(tag.clone(), healthy.contains(&tag));
         }
     }
 
