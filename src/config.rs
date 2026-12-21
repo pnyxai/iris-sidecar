@@ -152,6 +152,9 @@ pub struct WebUiConfig {
 //   • endpoint          – Base URL of the local model (e.g. http://localhost:1234)
 //   • model_name        – Model identifier to send in the JSON payload
 //   • max_model_len     – Context length (in tokens) of the model.
+//   • input/output/cache – Optional: USD per 1M tokens (input, output, cached).
+//                         Absent or null means 0, so pre-cost configs keep
+//                         working and are advertised to the gateway as 0.
 //   • custom_api_path   – Optional: overrides the incoming request path when
 //                         Iris calls this local model.
 //   • custom_headers    – Optional: extra HTTP headers sent to this local model
@@ -162,6 +165,12 @@ pub struct ModelConfig {
     pub endpoint: String,   // Base URL of the local model
     pub model_name: String, // Model identifier to use in the JSON payload
     pub max_model_len: u64, // Context length (tokens) of the model
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub input: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_api_path: Option<String>, // Optional path override for local model calls
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -174,6 +183,35 @@ pub struct ModelConfig {
 // These plain functions are referenced by `#[serde(default = "...")]`.
 // They must return the exact type of the field they serve.
 // ──────────────────────────────────────────────────────────────
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// A usable cost: a finite, non-negative number of USD per 1M tokens.
+pub fn is_valid_cost(cost: f64) -> bool {
+    cost.is_finite() && cost >= 0.0
+}
+
+/// Read an optional per-model cost (USD per 1M tokens).
+/// Absent or null means "no cost set" and becomes 0.0, which keeps older
+/// configs working and makes the `Pnyx-Local-Suppliers` header advertise 0.
+/// A present value must be a finite, non-negative number.
+fn model_cost_from_value(value: Option<&Value>, field: &str) -> Result<f64> {
+    let Some(value) = value else {
+        return Ok(0.0);
+    };
+    if value.is_null() {
+        return Ok(0.0);
+    }
+    let cost = value.as_f64().ok_or_else(|| {
+        anyhow::anyhow!("Invalid field: {field} must be a number of USD per 1M tokens")
+    })?;
+    if !is_valid_cost(cost) {
+        anyhow::bail!("Invalid field: {field} must be a finite, non-negative number");
+    }
+    Ok(cost)
+}
+
 fn default_base_url() -> String {
     "https://gateway.pnyxai.com".to_string()
 }
@@ -363,6 +401,9 @@ impl ModelConfig {
         if max_model_len == 0 {
             anyhow::bail!("Invalid field: max_model_len must be greater than 0");
         }
+        let input = model_cost_from_value(value.get("input"), "input")?;
+        let output = model_cost_from_value(value.get("output"), "output")?;
+        let cache = model_cost_from_value(value.get("cache"), "cache")?;
         let custom_api_path = value
             .get("custom_api_path")
             .and_then(|v| v.as_str())
@@ -376,6 +417,9 @@ impl ModelConfig {
             endpoint,
             model_name,
             max_model_len,
+            input,
+            output,
+            cache,
             custom_api_path,
             custom_headers,
         })
@@ -597,6 +641,88 @@ max_model_len: 0
         .unwrap();
 
         assert!(ModelConfig::from_value(Some(&value)).is_err());
+    }
+
+    #[test]
+    fn missing_costs_default_to_zero() {
+        let value: Value = serde_yaml::from_str(
+            r#"
+endpoint: "http://localhost:1234"
+model_name: "local-llama"
+max_model_len: 32000
+"#,
+        )
+        .unwrap();
+
+        let model = ModelConfig::from_value(Some(&value)).unwrap();
+        assert_eq!((model.input, model.output, model.cache), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn parses_model_costs_in_usd_per_million_tokens() {
+        let value: Value = serde_yaml::from_str(
+            r#"
+endpoint: "http://localhost:1234"
+model_name: "local-llama"
+max_model_len: 32000
+input: 0.5
+output: 2
+cache: 0.125
+"#,
+        )
+        .unwrap();
+
+        let model = ModelConfig::from_value(Some(&value)).unwrap();
+        assert_eq!((model.input, model.output, model.cache), (0.5, 2.0, 0.125));
+    }
+
+    #[test]
+    fn negative_cost_is_rejected() {
+        let value: Value = serde_yaml::from_str(
+            r#"
+endpoint: "http://localhost:1234"
+model_name: "local-llama"
+max_model_len: 32000
+input: -0.5
+"#,
+        )
+        .unwrap();
+
+        assert!(ModelConfig::from_value(Some(&value)).is_err());
+    }
+
+    #[test]
+    fn non_numeric_cost_is_rejected() {
+        let value: Value = serde_yaml::from_str(
+            r#"
+endpoint: "http://localhost:1234"
+model_name: "local-llama"
+max_model_len: 32000
+output: "0.5 USD"
+"#,
+        )
+        .unwrap();
+
+        assert!(ModelConfig::from_value(Some(&value)).is_err());
+    }
+
+    #[test]
+    fn zero_costs_are_omitted_when_saving() {
+        let value: Value = serde_yaml::from_str(
+            r#"
+endpoint: "http://localhost:1234"
+model_name: "local-llama"
+max_model_len: 32000
+input: 0
+"#,
+        )
+        .unwrap();
+
+        let model = ModelConfig::from_value(Some(&value)).unwrap();
+        let yaml = serde_yaml::to_string(&model).unwrap();
+        assert!(!yaml.contains("input"));
+        assert!(!yaml.contains("output"));
+        assert!(!yaml.contains("cache"));
     }
 
     #[test]

@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // for authorization tokens or any other endpoint-specific headers.
 //
 // `max_model_len` is the model's context length in tokens.
+//
+// `input`, `output` and `cache` are the model's prices in USD per 1M tokens
+// (input, output and cached tokens). They are optional in the config and
+// default to 0, meaning "no cost set".
 // ──────────────────────────────────────────────────────────────
 #[derive(Debug, Clone)]
 pub struct LocalModel {
@@ -31,6 +35,9 @@ pub struct LocalModel {
     pub endpoint: String,  // Base URL, e.g. "http://localhost:1234"
     pub model_name: String, // The model identifier to send in the JSON payload
     pub max_model_len: u64, // Context length in tokens
+    pub input: f64,        // USD per 1M input tokens (0 = not set)
+    pub output: f64,       // USD per 1M output tokens (0 = not set)
+    pub cache: f64,        // USD per 1M cached tokens (0 = not set)
     pub custom_api_path: Option<String>, // Optional path override for local model calls
     pub custom_headers: std::collections::HashMap<String, String>, // Optional headers sent to the local model
 }
@@ -73,9 +80,15 @@ impl LocalModel {
     }
 
     /// Format this model for the `Pnyx-Local-Suppliers` header:
-    /// `<tag>;<max_model_len>` (e.g. "gpt-oss-20b;131072").
+    /// `<tag>;<max_model_len>;<input>;<output>;<cache>`
+    /// (e.g. "gpt-oss-20b;131072;0.5;2.25;0.125"). Costs are USD per 1M
+    /// tokens and default to `0` when unset, so legacy configs advertise
+    /// "tag;131072;0;0;0".
     pub fn supplier_entry(&self) -> String {
-        format!("{};{}", self.model_tag, self.max_model_len)
+        format!(
+            "{};{};{};{};{}",
+            self.model_tag, self.max_model_len, self.input, self.output, self.cache
+        )
     }
 }
 
@@ -83,7 +96,8 @@ impl LocalModel {
 // suppliers_header_value
 // ──────────────────────────────────────────────────────────────
 // Builds the `Pnyx-Local-Suppliers` header value for the given healthy
-// model tags: `<tag-1>;<context-len-1>,<tag-2>;<context-len-2>`.
+// model tags:
+// `<tag-1>;<ctx-1>;<input-1>;<output-1>;<cache-1>,<tag-2>;<ctx-2>;...`.
 // Tags missing from `models` are skipped (they can only appear if the
 // config changed mid-request).
 // ──────────────────────────────────────────────────────────────
@@ -363,6 +377,9 @@ mod tests {
             endpoint: "http://localhost:1234".to_string(),
             model_name: "local".to_string(),
             max_model_len: 32000,
+            input: 0.0,
+            output: 0.0,
+            cache: 0.0,
             custom_api_path: None,
             custom_headers,
         }
@@ -371,7 +388,7 @@ mod tests {
     #[test]
     fn supplier_entry_formats_tag_and_context_length() {
         let model = test_model(std::collections::HashMap::new());
-        assert_eq!(model.supplier_entry(), "test-model;32000");
+        assert_eq!(model.supplier_entry(), "test-model;32000;0;0;0");
     }
 
     #[test]
@@ -381,6 +398,9 @@ mod tests {
             endpoint: "http://localhost:1234".to_string(),
             model_name: tag.to_string(),
             max_model_len: ctx,
+            input: 0.0,
+            output: 0.0,
+            cache: 0.0,
             custom_api_path: None,
             custom_headers: std::collections::HashMap::new(),
         };
@@ -391,15 +411,31 @@ mod tests {
         let healthy = vec!["model-a".to_string(), "model-b".to_string()];
 
         let value = suppliers_header_value(&models, &healthy);
-        assert_eq!(value, "model-a;131072,model-b;32768");
+        assert_eq!(value, "model-a;131072;0;0;0,model-b;32768;0;0;0");
 
         // Unknown tags are skipped; empty input yields empty string.
         let healthy_with_unknown = vec!["model-x".to_string(), "model-b".to_string()];
         assert_eq!(
             suppliers_header_value(&models, &healthy_with_unknown),
-            "model-b;32768"
+            "model-b;32768;0;0;0"
         );
         assert_eq!(suppliers_header_value(&models, &[]), "");
+    }
+
+    #[test]
+    fn supplier_entry_formats_configured_costs() {
+        let model = LocalModel {
+            model_tag: "paid-model".to_string(),
+            endpoint: "http://localhost:1234".to_string(),
+            model_name: "paid".to_string(),
+            max_model_len: 8192,
+            input: 0.5,
+            output: 2.25,
+            cache: 0.125,
+            custom_api_path: None,
+            custom_headers: std::collections::HashMap::new(),
+        };
+        assert_eq!(model.supplier_entry(), "paid-model;8192;0.5;2.25;0.125");
     }
 
     #[test]

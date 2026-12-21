@@ -20,7 +20,7 @@ If your local model is offline or the requests is too complex, the gateway will 
 
 ### Key features
 - **Health monitoring**: Before every request, Iris checks the health of all local models and reports only the healthy ones to the gateway (no downtime due to local hiccups).
-- **Full local model ownership**: Iris controls 100% of the local model configuration (endpoint, model name, context length, etc). The gateway is told which models are healthy via the `Pnyx-Local-Suppliers` header, formatted as `<tag>;<max_model_len>` pairs.
+- **Full local model ownership**: Iris controls 100% of the local model configuration (endpoint, model name, context length, etc). The gateway is told which models are healthy via the `Pnyx-Local-Suppliers` header, formatted as `<tag>;<max_model_len>;<input>;<output>;<cache>` cost tuples (USD per 1M tokens; unset costs are sent as `0`).
 - **Environment overrides**: Sensitive tokens and the listening port can be set via environment variables.
 - **Streaming support**: Responses from both the gateway and local models are streamed back to the user (SSE/JSON).
 - **Docker ready**: Includes a `Dockerfile` and `docker-compose.yml` for quick deployment without installing Rust.
@@ -79,9 +79,13 @@ models:
     # Mandatory: the model name to use in the OpenAI-compatible JSON payload
     model_name: "local-llama"
     # Mandatory: context window in tokens. Iris advertises each healthy local
-    # model to the gateway via the `Pnyx-Local-Suppliers` header in the format
-    # `<tag>;<max_model_len>` (e.g. "my-local-llm-model;32768").
+    # model to the gateway via `Pnyx-Local-Suppliers` as
+    # `<tag>;<max_model_len>;<input>;<output>;<cache>`.
     max_model_len: 32768
+    # Optional: USD per 1M tokens (missing values default to 0)
+    # input: 0.0
+    # output: 0.0
+    # cache: 0.0
     # Optional: overrides the incoming request path when calling this local model
     # custom_api_path: "/v1/chat/completions"
     # Optional: extra headers sent to this local model on generation and health checks
